@@ -47,6 +47,23 @@ updates the same tools in the same place. You can also add or remove tools there
 .\Install-DevTools.ps1 -Update
 ```
 
+### Every week, by itself
+
+At the end of an interactive run the script offers to update the tools every week. Or turn it on any time:
+
+```powershell
+.\Install-DevTools.ps1 -Schedule      # on
+.\Install-DevTools.ps1 -Unschedule    # off
+```
+
+It is a Windows scheduled task, for you only (no admin rights, no stored password): every Monday at 12:37, or
+at the next chance if the PC was off. It runs `-Update` and writes `~\.devtools-installer\update.log` (the run
+before: `update.prev.log`). It runs while you are signed in, which WSL needs.
+
+`-Update` first brings the installer itself up to date: `git pull` when the script is in a clone of this repo,
+or the latest copy from GitHub when you started it straight from GitHub (the task then keeps its own copy in
+`~\.devtools-installer`).
+
 Each tool is cloned the first time and `git pull --ff-only`'d after that. A checkout with local changes is not
 pulled, only rebuilt.
 
@@ -112,5 +129,7 @@ Every Python tool gets its own virtual environment (`<tool>/.venv`), never the s
 | `-Tools a,b` / `-All` | which tools, without asking |
 | `-Update` | update the saved tools, no questions |
 | `-Yes` | do not ask before starting |
+| `-Schedule` / `-Unschedule` | weekly update on / off |
+| `-NoSelfUpdate` | with `-Update`: do not update the installer itself first |
 
 `Get-Help .\Install-DevTools.ps1 -Full` has the details.

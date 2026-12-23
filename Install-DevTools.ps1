@@ -65,6 +65,19 @@
 .PARAMETER Yes
     Do not ask before starting.
 
+.PARAMETER Schedule
+    Turn on the weekly update: a Windows scheduled task, for you only (no admin rights), runs this script with
+    -Update every Monday at 12:37, or at the next chance when the PC was off then. Its output goes to
+    ~\.devtools-installer\update.log (the run before that: update.prev.log). On its own, -Schedule only does that.
+    An interactive run offers it at the end.
+
+.PARAMETER Unschedule
+    Turn the weekly update off (removes the scheduled task) and stop.
+
+.PARAMETER NoSelfUpdate
+    With -Update, do not update this script first. Normally -Update first runs git pull when the script is in a
+    clone of devtools-installer, or downloads the latest copy when it is the copy the weekly update keeps.
+
 .EXAMPLE
     .\Install-DevTools.ps1
 .EXAMPLE
@@ -73,6 +86,8 @@
     .\Install-DevTools.ps1 -Target Folder -Path D:\Tools -Tools pr-pull,codelens
 .EXAMPLE
     .\Install-DevTools.ps1 -Update
+.EXAMPLE
+    .\Install-DevTools.ps1 -Schedule
 #>
 [CmdletBinding()]
 param(
@@ -82,7 +97,10 @@ param(
     [string[]]$Tools,
     [switch]$All,
     [switch]$Update,
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$Schedule,
+    [switch]$Unschedule,
+    [switch]$NoSelfUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,6 +113,67 @@ function Stop-Script([int]$Code) {
 }
 # In your home folder, so a rerun finds it wherever the script is (also when run straight from GitHub).
 $SettingsFile = Join-Path $HOME '.devtools-installer.json'
+$StateDir = Join-Path $HOME '.devtools-installer'          # the weekly update's copy of this script, and its logs
+$TaskName = 'devtools-installer weekly update'
+$RawUrl = 'https://raw.githubusercontent.com/markbac/devtools-installer/main/Install-DevTools.ps1'
+
+# --- weekly update (Windows scheduled task) ------------------------------------------------------------------------
+function Get-WeeklyTask { Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+
+function Register-WeeklyUpdate {
+    # The task needs a script file that stays put: this one when it is a file outside the temp folder, else a copy
+    # in ~\.devtools-installer that -Update keeps current from GitHub.
+    $script = $PSCommandPath
+    if (-not $script -or $script.StartsWith([IO.Path]::GetTempPath(), [StringComparison]::OrdinalIgnoreCase)) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+        $script = Join-Path $StateDir 'Install-DevTools.ps1'
+        Write-Sub "Saving a copy of the installer for the weekly update: $script"
+        Invoke-WebRequest -UseBasicParsing $RawUrl -OutFile $script
+    }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    $log = Join-Path $StateDir 'update.log'
+    $prev = Join-Path $StateDir 'update.prev.log'
+    $command = "Move-Item -Force -ErrorAction SilentlyContinue '$log' '$prev'; & '$script' -Update *> '$log'; exit `$LASTEXITCODE"
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$command`""
+    $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '12:37'
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+    # Interactive: runs as you while you are signed in (WSL needs that), with no stored password and no admin rights.
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+        -Description 'Updates the markbac dev tools: Install-DevTools.ps1 -Update (github.com/markbac/devtools-installer)' -Force | Out-Null
+    Write-Host "Weekly update is on: Mondays at 12:37 (or at the next chance), scheduled task '$TaskName'." -ForegroundColor Green
+    Write-Note "Runs: $script -Update"
+    Write-Note "Log:  $log"
+    Write-Note 'Turn it off with -Unschedule, or in Task Scheduler.'
+}
+
+function Update-Self {
+    # -Update first brings this script up to date, then runs the new version when it changed.
+    if ($NoSelfUpdate -or -not $PSCommandPath) { return }
+    $dir = Split-Path $PSCommandPath
+    $before = (Get-FileHash $PSCommandPath).Hash
+    if (Test-Path (Join-Path $dir '.git')) {
+        if (git -C $dir status --porcelain --untracked-files=no) { Write-Note 'installer: local changes, so it is not pulled'; return }
+        Write-Sub "Updating the installer itself: git pull in $dir"
+        git -C $dir pull -q --ff-only | Out-Host
+        if ($LASTEXITCODE) { Write-Warning 'installer pull failed; using this version'; return }
+    }
+    elseif ($PSCommandPath -eq (Join-Path $StateDir 'Install-DevTools.ps1')) {
+        Write-Sub 'Updating the installer itself: downloading the latest from GitHub'
+        $tmp = "$PSCommandPath.new"
+        try { Invoke-WebRequest -UseBasicParsing $RawUrl -OutFile $tmp; Move-Item -Force $tmp $PSCommandPath }
+        catch { Write-Warning "installer download failed ($_); using this version"; return }
+    }
+    else { return }
+    if ((Get-FileHash $PSCommandPath).Hash -ne $before) {
+        Write-Sub 'The installer changed: running the new version'
+        & $PSCommandPath -Update -NoSelfUpdate
+        Stop-Script $LASTEXITCODE
+    }
+    Write-Note 'installer already up to date'
+}
 
 # --- the tools: what each is, and how it is installed in each place ---------------------------------------------
 $Catalog = [ordered]@{
@@ -174,6 +253,18 @@ function Select-Tools([string[]]$Current) {
 }
 
 Write-Banner 'Dev tools installer: installs or updates markbac tools'
+
+if ($Unschedule) {
+    if (Get-WeeklyTask) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Write-Host 'Weekly update is off: the scheduled task is removed.' }
+    else { Write-Host 'Weekly update was not on.' }
+    Stop-Script 0
+}
+if ($Schedule -and -not ($Target -or $Tools -or $All -or $Update)) {
+    if (-not (Test-Path $SettingsFile)) { throw "Nothing installed yet ($SettingsFile): run the script once first, then -Schedule." }
+    Register-WeeklyUpdate
+    Stop-Script 0
+}
+if ($Update) { Update-Self }
 
 $saved = $null
 $reuse = $false
@@ -701,4 +792,12 @@ if ($Target -eq 'Wsl') { Install-InWsl } else { Install-InFolder }
 $verdict = if ($script:ExitCode -eq 0) { 'Finished' } else { 'Finished with failures (see the summary)' }
 Write-Banner "$verdict in $(Format-Time $total.Elapsed)"
 Write-Host 'Run this script again any time to update the tools (Enter at the first question, or -Update).'
+
+if ($Schedule) { Register-WeeklyUpdate }
+elseif (Get-WeeklyTask) { Write-Note "Weekly update: on (scheduled task '$TaskName'; -Unschedule turns it off)" }
+elseif (-not ($Update -or $Yes)) {
+    $a = Read-Host "`nUpdate these tools automatically every week (Mondays 12:37, a Windows scheduled task)? [Y/n]"
+    if (-not $a -or $a -match '^(y|yes)$') { Register-WeeklyUpdate }
+    else { Write-Note 'No weekly update. Turn it on later with -Schedule.' }
+}
 Stop-Script $script:ExitCode
