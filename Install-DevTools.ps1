@@ -109,7 +109,7 @@ $Catalog = [ordered]@{
                            Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
     'techwright'      = @{ Desc = 'Markdown to Word/PowerPoint/PDF/HTML'
                            Wsl = 'techwright web in Docker on http://localhost:8888 (first build ~5 GB, 5-30 min)'
-                           Folder = 'Python venv; techwright command' }
+                           Folder = 'Python venv; techwright command (its conversions use Docker Engine in WSL)' }
     'pr-pull'         = @{ Desc = 'review ADO/GitHub/GitLab pull requests locally'
                            Wsl = 'Python venv (standard library only); pr_pull command'
                            Folder = 'Python venv (standard library only); pr_pull command' }
@@ -124,7 +124,7 @@ $Catalog = [ordered]@{
                            Folder = 'npm build + Chromium; arch-text command' }
     'bpmn-text'       = @{ Desc = 'BPMN as text, with a web editor'
                            Wsl = 'web editor in Docker on http://localhost:8080'
-                           Folder = 'bpmn-text''s own update script: npm build, Chromium, bpmn-text command' }
+                           Folder = 'bpmn-text''s own update script: npm build, Chromium; bpmn-text command' }
 }
 $Names = @($Catalog.Keys)
 
@@ -580,6 +580,7 @@ $FolderInstall = @{
         $d = Get-Repo 'groma'
         Write-Sub "Running groma's own update script (venv, packages, web UI build, tool checks)"
         & (Join-Path $d 'scripts\update.ps1') -NoPull -NoPath | Out-Host
+        if ($LASTEXITCODE) { throw 'groma update.ps1 failed (its message is above)' }
         Write-Sub "Adding req and groma to $Bin"
         foreach ($c in 'req', 'groma') { New-Shim $c "`"$(Join-Path $d ".venv\Scripts\$c.exe")`" %*" }
         'req --help; web UI: req serve (in a requirements repo)'
@@ -591,7 +592,7 @@ $FolderInstall = @{
     }
     'techwright' = {
         Install-Venv (Get-Repo 'techwright') @('techwright')
-        'techwright doctor (shows which external tools, e.g. pandoc, it still needs)'
+        'techwright doctor (conversions run in Docker Engine inside WSL: install WSL + Docker with -Target Wsl once)'
     }
     'omni-uart' = { Install-Venv (Get-Repo 'omni-uart') @('omni-uart'); 'omni-uart --help' }
     'pr-pull' = {
@@ -626,8 +627,12 @@ $FolderInstall = @{
     'bpmn-text' = {
         Assert-Node
         $d = Get-Repo 'bpmn-text'
-        Write-Sub "Running bpmn-text's own update script (npm ci, Chromium, build, bpmn-text command, self-check)"
-        & (Join-Path $d 'scripts\update.ps1') -NoPull | Out-Host
+        Write-Sub "Running bpmn-text's own update script (npm ci, Chromium, build, self-check)"
+        # -NoLink: no global npm link (it would repoint any other bpmn-text); the command goes in bin like the rest
+        & (Join-Path $d 'scripts\update.ps1') -NoPull -NoLink | Out-Host
+        if ($LASTEXITCODE) { throw 'bpmn-text update.ps1 failed (its message is above)' }
+        Write-Sub "Adding the bpmn-text command to $Bin"
+        New-Shim 'bpmn-text' "node `"$(Join-Path $d 'packages\cli\dist\cli.js')`" %*"
         "bpmn-text --help; editor: $(Join-Path $d 'scripts\update.ps1') -NoPull -Serve"
     }
 }
@@ -667,10 +672,23 @@ function Install-InFolder {
         Write-Host ('  {0,-7}' -f $r.Result) -ForegroundColor $col -NoNewline
         Write-Host (' {0,-16} {1,8}   {2}' -f $r.Tool, $r.Time, $r.Use)
     }
+    # bin goes FIRST in the user PATH, so these commands win over older installs of the same tools.
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($userPath -split ';') -notcontains $Bin) {
-        [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';'), $Bin) -join ';'), 'User')
-        Write-Host "`nAdded $Bin to your user PATH: open a new terminal to use the commands." -ForegroundColor Yellow
+    $parts = @($userPath -split ';' | Where-Object { $_ })
+    if ($parts.Count -eq 0 -or $parts[0] -ne $Bin) {
+        $new = (@($Bin) + @($parts | Where-Object { $_ -ne $Bin })) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $new, 'User')
+        Write-Host "`nPut $Bin first in your user PATH: open a new terminal to use the commands." -ForegroundColor Yellow
+    }
+    # Same order a new terminal will have: machine PATH, then user PATH.
+    $env:Path = ([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) -join ';'
+    $shadowed = foreach ($shim in Get-ChildItem $Bin -Filter *.cmd) {
+        $first = Get-Command $shim.BaseName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($first -and $first.Source -ne $shim.FullName) { "  $($shim.BaseName): $($first.Source) comes first" }
+    }
+    if ($shadowed) {
+        Write-Host "`nOlder copies come before $Bin on the PATH (in the machine PATH): uninstall them or move them" -ForegroundColor Yellow
+        $shadowed | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
     }
     if ($results | Where-Object Result -ne 'OK') { $script:ExitCode = 1 }
 }

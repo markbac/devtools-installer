@@ -87,8 +87,12 @@ Good to know about Docker in WSL:
 
 **Windows folder** (`C:\DevTools` by default)
 
-Every tool is installed natively, with commands in `C:\DevTools\bin`, which is added to your user PATH.
+Every tool is installed natively, with commands in `C:\DevTools\bin`, which goes first in your user PATH (so
+these win over older installs; the summary warns about any that still come first). Nothing is installed globally.
 Needs Python 3.11+ and Node.js 20.19+ or 22.12+ (`winget install Python.Python.3.13 OpenJS.NodeJS.LTS`).
+
+techwright's conversions run in its tool image in **Docker Engine inside WSL**, even in a folder install
+(never Docker Desktop): `techwright doctor` checks it. Running the WSL install once sets WSL and Docker up.
 
 Every Python tool gets its own virtual environment (`<tool>/.venv`), never the system Python.
 
