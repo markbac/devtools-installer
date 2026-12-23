@@ -1,0 +1,112 @@
+# devtools-installer
+
+One PowerShell script that installs, and later updates, these tools on a Windows dev PC:
+
+| Tool | What it is |
+|---|---|
+| [groma](https://github.com/markbac/groma) | requirements management (web server + `req` CLI) |
+| [codelens](https://github.com/markbac/codelens) | C/C++/Python static analysis *(private repo)* |
+| [sbom-review-kit](https://github.com/markbac/sbom-review-kit) | SBOM generation and component reviews *(private repo)* |
+| [techwright](https://github.com/markbac/techwright) | Markdown to Word/PowerPoint/PDF/HTML |
+| [pr-pull](https://github.com/markbac/pr-pull) | review Azure DevOps/GitHub/GitLab pull requests locally |
+| [journey-map](https://github.com/markbac/journey-map) | journey map / architecture slide builder *(private repo)* |
+| [omni-uart](https://github.com/markbac/omni-uart) | serial/UART terminal and logger |
+| [arch-text](https://github.com/markbac/arch-text) | architecture diagrams as text -> Excalidraw/SVG/PNG |
+| [bpmn-text](https://github.com/markbac/bpmn-text) | BPMN as text, with a web editor |
+
+The private repos need read access: ask for it, or leave those tools out.
+
+## Run it
+
+```powershell
+git clone https://github.com/markbac/devtools-installer
+cd devtools-installer
+powershell -ExecutionPolicy Bypass -File .\Install-DevTools.ps1
+```
+
+Or straight from GitHub, without cloning:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/markbac/devtools-installer/main/Install-DevTools.ps1)))
+```
+
+It asks:
+
+1. **Where:** WSL (the web tools run as Docker containers) or a Windows folder (everything installed natively).
+2. **Which tools:** all of them, or pick some by number or name.
+
+It then shows the plan and asks before changing anything. Each tool gets a numbered step (`[3/9] groma`) with
+what it is doing, and the run ends with a summary: each tool's result, time taken and how to use it.
+
+## Update
+
+Run it again. Your choices are saved in `~\.devtools-installer.json`, so pressing Enter at the first question
+updates the same tools in the same place. You can also add or remove tools there. With no questions at all:
+
+```powershell
+.\Install-DevTools.ps1 -Update
+```
+
+Each tool is cloned the first time and `git pull --ff-only`'d after that. A checkout with local changes is not
+pulled, only rebuilt.
+
+## What goes where
+
+**WSL** (`~/devtools` by default)
+
+| Tool | Installed as | Use |
+|---|---|---|
+| groma | Docker container | http://localhost:8765 |
+| sbom-review-kit | Docker container | http://localhost:8766 |
+| bpmn-text | Docker container (web editor) | http://localhost:8080 |
+| techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888 |
+| arch-text | Docker image + `arch-text` command | `arch-text --help` |
+| codelens, omni-uart | Python virtual environment each | `codelens`, `omni-uart` |
+| pr-pull | Python virtual environment (standard library only) | `pr_pull` |
+| journey-map | files only | open `journey_builder.html` |
+
+If a port is already taken on the first install, the next free one is used, and shown in the summary.
+Commands go in `~/.local/bin`.
+
+Docker is always **Docker Engine inside WSL, never Docker Desktop**:
+
+- no WSL distribution: WSL is set up with Ubuntu (`wsl --install -d Ubuntu`); you create a Linux user
+- no Docker in the distro: Docker Engine is installed from Docker's apt repository (sudo asks for your Linux
+  password), started, and you are added to the `docker` group
+- the distro uses Docker Desktop's WSL integration: the script stops and tells you how to turn it off
+
+Good to know about Docker in WSL:
+
+- **The containers run while the distro runs.** WSL stops a distro a little while after its last terminal
+  closes, and the web tools go with it. Open a WSL terminal (or run `wsl -d Ubuntu`) and they start again
+  by themselves.
+- **Use one distro for Docker.** All WSL distros share one network, so two Docker Engines in two distros
+  fight over ports and firewall rules and break each other's containers.
+- A copy of `docker` that WSL finds through the Windows PATH (Docker Desktop's, under `/mnt/c/...`) is
+  ignored. Docker Engine is installed in the distro instead.
+
+**Windows folder** (`C:\DevTools` by default)
+
+Every tool is installed natively, with commands in `C:\DevTools\bin`, which is added to your user PATH.
+Needs Python 3.11+ and Node.js 20.19+ or 22.12+ (`winget install Python.Python.3.13 OpenJS.NodeJS.LTS`).
+
+Every Python tool gets its own virtual environment (`<tool>/.venv`), never the system Python.
+
+## Sign-in for the private repos
+
+- Windows: Git Credential Manager (comes with Git for Windows) asks the first time.
+- WSL: if WSL's git has no credential helper, the script uses Windows' Git Credential Manager. Otherwise
+  set one up, for example `gh auth login && gh auth setup-git`.
+
+## Options
+
+| Option | |
+|---|---|
+| `-Target Wsl\|Folder` | where, without asking |
+| `-Path <folder>` | install folder |
+| `-Distro <name>` | WSL distribution |
+| `-Tools a,b` / `-All` | which tools, without asking |
+| `-Update` | update the saved tools, no questions |
+| `-Yes` | do not ask before starting |
+
+`Get-Help .\Install-DevTools.ps1 -Full` has the details.

@@ -1,0 +1,3 @@
+# saved choices live in ~/.devtools-installer.json, but never commit an old local copy
+devtools.settings.json
+*.log

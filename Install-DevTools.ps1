@@ -1,0 +1,686 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Install or update Mark's dev tools on a dev PC: in WSL (web tools as Docker containers) or in a Windows folder.
+
+.DESCRIPTION
+    Tools: groma, codelens, sbom-review-kit, techwright, pr-pull, journey-map, omni-uart, arch-text, bpmn-text.
+
+    What it does:
+      1. Asks where to install (WSL or a Windows folder) and which tools (all, or pick some).
+      2. Shows the plan, tool by tool, and asks before changing anything.
+      3. For each tool, numbered [1/N], [2/N] ...: gets the code (git clone the first time, git pull --ff-only
+         after that; a checkout with local changes is not pulled, only rebuilt), then builds and installs it.
+      4. Prints a summary: each tool's result, how long it took and how to use it.
+
+    The answers are saved in ~\.devtools-installer.json (your user folder). Run the script again to update the
+    same tools in the same place (Enter at the first question), or to add or remove tools. -Update does that
+    without any questions.
+
+    WSL (-Target Wsl), in ~/devtools by default:
+        groma            Docker container, http://localhost:8765
+        sbom-review-kit  Docker container, http://localhost:8766
+        bpmn-text        Docker container (web editor), http://localhost:8080
+        techwright       Docker container (techwright web), http://localhost:8888
+        arch-text        Docker image, plus an `arch-text` command that runs it on the current folder
+        codelens, omni-uart   a Python virtual environment each, commands in ~/.local/bin
+        pr-pull          a Python virtual environment (standard library only), `pr_pull` in ~/.local/bin
+        journey-map      just the files: open journey_builder.html in a browser
+
+    Folder (-Target Folder), C:\DevTools by default:
+        Every tool installed natively. Commands go in <folder>\bin, which is added to your user PATH.
+
+    Every Python tool gets its own virtual environment (<tool>\.venv), never the system Python; in WSL the
+    web tools' Python runs inside their containers.
+
+    Docker is always Docker Engine installed inside WSL, never Docker Desktop:
+      - no WSL distribution yet: WSL is set up with Ubuntu (wsl --install -d Ubuntu); you create a Linux user
+      - no Docker in the distro: Docker Engine is installed from Docker's apt repository (sudo asks for your
+        Linux password), started, and your user added to the docker group
+      - the distro uses Docker Desktop's WSL integration: the script stops and says how to turn it off
+    A default port that is already taken (8765, 8766, 8080, 8888) moves to the next free one on first install.
+
+    Needs: git. WSL: python3 with python3-venv. Folder: Python 3.11+ and Node.js 20.19+ or 22.12+.
+    codelens, sbom-review-kit and journey-map are private repositories: you need read access to them. In WSL
+    the script uses Windows' Git Credential Manager when WSL's git has no credential helper of its own.
+
+.PARAMETER Target
+    Wsl or Folder. Asked when not given.
+
+.PARAMETER Path
+    Where the tools go. WSL: a Linux path (default ~/devtools). Folder: a Windows path (default C:\DevTools).
+
+.PARAMETER Distro
+    The WSL distribution (default: asked when there is more than one).
+
+.PARAMETER Tools
+    The tools to install or update, such as groma,codelens. Skips the question.
+
+.PARAMETER All
+    All the tools. Skips the question.
+
+.PARAMETER Update
+    Update the saved tools in the saved place with no questions (for a scheduled task, say).
+
+.PARAMETER Yes
+    Do not ask before starting.
+
+.EXAMPLE
+    .\Install-DevTools.ps1
+.EXAMPLE
+    .\Install-DevTools.ps1 -Target Wsl -All
+.EXAMPLE
+    .\Install-DevTools.ps1 -Target Folder -Path D:\Tools -Tools pr-pull,codelens
+.EXAMPLE
+    .\Install-DevTools.ps1 -Update
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Wsl', 'Folder')] [string]$Target,
+    [string]$Path,
+    [string]$Distro,
+    [string[]]$Tools,
+    [switch]$All,
+    [switch]$Update,
+    [switch]$Yes
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Run as a file: exit with the code. Run as a script block (straight from GitHub): stop without closing the window.
+function Stop-Script([int]$Code) {
+    $global:LASTEXITCODE = $Code
+    if ($PSCommandPath) { exit $Code }
+    break
+}
+# In your home folder, so a rerun finds it wherever the script is (also when run straight from GitHub).
+$SettingsFile = Join-Path $HOME '.devtools-installer.json'
+
+# --- the tools: what each is, and how it is installed in each place ---------------------------------------------
+$Catalog = [ordered]@{
+    'groma'           = @{ Desc = 'requirements management (web server + req CLI)'
+                           Wsl = 'Docker container on http://localhost:8765'
+                           Folder = 'groma''s own update script: Python venv, web UI build; req/groma commands' }
+    'codelens'        = @{ Desc = 'C/C++/Python static analysis (private repo)'
+                           Wsl = 'Python venv; codelens command'
+                           Folder = 'Python venv; codelens command' }
+    'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews (private repo)'
+                           Wsl = 'Docker container on http://localhost:8766'
+                           Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
+    'techwright'      = @{ Desc = 'Markdown to Word/PowerPoint/PDF/HTML'
+                           Wsl = 'techwright web in Docker on http://localhost:8888 (first build ~5 GB, 5-30 min)'
+                           Folder = 'Python venv; techwright command' }
+    'pr-pull'         = @{ Desc = 'review ADO/GitHub/GitLab pull requests locally'
+                           Wsl = 'Python venv (standard library only); pr_pull command'
+                           Folder = 'Python venv (standard library only); pr_pull command' }
+    'journey-map'     = @{ Desc = 'journey map / architecture slide builder, one HTML file (private repo)'
+                           Wsl = 'files only: open journey_builder.html'
+                           Folder = 'files only; journey-map command opens it' }
+    'omni-uart'       = @{ Desc = 'serial/UART terminal and logger'
+                           Wsl = 'Python venv; omni-uart command (serial ports need usbipd)'
+                           Folder = 'Python venv; omni-uart command' }
+    'arch-text'       = @{ Desc = 'architecture diagrams as text -> Excalidraw/SVG/PNG'
+                           Wsl = 'Docker image; arch-text command runs it'
+                           Folder = 'npm build + Chromium; arch-text command' }
+    'bpmn-text'       = @{ Desc = 'BPMN as text, with a web editor'
+                           Wsl = 'web editor in Docker on http://localhost:8080'
+                           Folder = 'bpmn-text''s own update script: npm build, Chromium, bpmn-text command' }
+}
+$Names = @($Catalog.Keys)
+
+# --- output helpers ----------------------------------------------------------------------------------------------
+function Write-Banner([string]$Text) {
+    $line = '=' * 78
+    Write-Host "`n$line`n  $Text`n$line" -ForegroundColor Cyan
+}
+function Write-ToolHeader([int]$N, [int]$Of, [string]$Name, [string]$How) {
+    Write-Host ("`n[{0}/{1}] {2}" -f $N, $Of, $Name) -ForegroundColor Cyan -NoNewline
+    Write-Host "  - $How" -ForegroundColor DarkCyan
+}
+function Write-Sub([string]$Text) { Write-Host "  > $Text" -ForegroundColor White }
+function Write-Note([string]$Text) { Write-Host "    $Text" -ForegroundColor DarkGray }
+function Format-Time([TimeSpan]$T) { if ($T.TotalMinutes -ge 1) { '{0}m {1:00}s' -f [int][math]::Floor($T.TotalMinutes), $T.Seconds } else { '{0}s' -f [int]$T.TotalSeconds } }
+
+# --- questions ---------------------------------------------------------------------------------------------------
+function Read-Choice([string]$Prompt, [string[]]$Options, [int]$Default = 1) {
+    Write-Host "`n$Prompt" -ForegroundColor Yellow
+    for ($i = 0; $i -lt $Options.Count; $i++) { Write-Host ("  {0}) {1}" -f ($i + 1), $Options[$i]) }
+    while ($true) {
+        $a = Read-Host "Choose 1-$($Options.Count) [$Default]"
+        if (-not $a) { return $Default }
+        if ($a -match '^\d+$' -and [int]$a -ge 1 -and [int]$a -le $Options.Count) { return [int]$a }
+        Write-Host '  Type one of the numbers.' -ForegroundColor Yellow
+    }
+}
+
+function Select-Tools([string[]]$Current) {
+    Write-Host "`nPick the tools:" -ForegroundColor Yellow
+    for ($i = 0; $i -lt $Names.Count; $i++) {
+        $mark = if ($Current -contains $Names[$i]) { '*' } else { ' ' }
+        Write-Host ("  {0}{1,2}) {2,-16} {3}" -f $mark, ($i + 1), $Names[$i], $Catalog[$Names[$i]].Desc)
+    }
+    if ($Current) { Write-Host '  (* = installed now; leave one out to stop updating it - nothing is uninstalled)' -ForegroundColor DarkGray }
+    while ($true) {
+        $a = Read-Host 'Numbers or names, separated by commas or spaces (e.g. 1,3,5)'
+        $picked = @(); $bad = @()
+        foreach ($t in ($a -split '[,\s]+' | Where-Object { $_ })) {
+            if ($t -match '^\d+$' -and [int]$t -ge 1 -and [int]$t -le $Names.Count) { $picked += $Names[[int]$t - 1] }
+            elseif ($Names -contains $t) { $picked += $t }
+            else { $bad += $t }
+        }
+        if ($bad) { Write-Host "  Not a tool: $($bad -join ', ')" -ForegroundColor Yellow; continue }
+        if ($picked) { return @($picked | Select-Object -Unique) }
+    }
+}
+
+Write-Banner 'Dev tools installer: installs or updates markbac tools'
+
+$saved = $null
+$reuse = $false
+if (Test-Path $SettingsFile) { $saved = Get-Content $SettingsFile -Raw | ConvertFrom-Json }
+
+if ($Update) {
+    if (-not $saved) { throw "Nothing saved yet ($SettingsFile): run the script once without -Update." }
+    $Target = $saved.Target; $Path = $saved.Path; $Distro = $saved.Distro; $Tools = @($saved.Tools); $reuse = $true
+    Write-Host 'Updating the saved tools (-Update).'
+}
+elseif ($saved -and -not $Target -and -not $Tools -and -not $All) {
+    $where = if ($saved.Target -eq 'Wsl') { "WSL $(if ($saved.Distro) { $saved.Distro } else { '(default distro)' }): $($saved.Path)" } else { $saved.Path }
+    Write-Host "Last time: $($saved.Tools -join ', ')`n       in: $where"
+    $c = Read-Choice 'What now?' @('Update those tools', 'Choose tools again (add or remove)', 'Start over (install somewhere else)')
+    if ($c -le 2) { $Target = $saved.Target; $Path = $saved.Path; $Distro = $saved.Distro; $reuse = $true }
+    if ($c -eq 1) { $Tools = @($saved.Tools) }
+    if ($c -eq 2) { $Tools = Select-Tools @($saved.Tools) }
+}
+
+if (-not $Target) {
+    $c = Read-Choice 'Install where?' @('WSL: web tools as Docker containers, command-line tools in Linux', 'A Windows folder: everything installed natively')
+    $Target = @('Wsl', 'Folder')[$c - 1]
+}
+function Get-WslDistros {
+    # docker-desktop* are Docker Desktop's own distros: never used.
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return @() }
+    $out = try { wsl.exe -l -q 2>$null } catch { $null }
+    if ($LASTEXITCODE -ne 0) { return @() }   # no distribution: it prints a help message instead of names
+    @($out | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notmatch '^docker-desktop' })
+}
+if ($Target -eq 'Wsl') {
+    $list = Get-WslDistros
+    if (-not $list -and -not ($Distro -and $reuse)) {
+        Write-Banner 'WSL has no Linux distribution: setting up WSL with Ubuntu'
+        Write-Host 'This runs: wsl --install -d Ubuntu'
+        Write-Host ' - Windows may ask for admin rights (UAC), and to restart if WSL was not turned on before.'
+        Write-Host ' - Ubuntu then asks you for a new Linux user name and password. Remember the password:'
+        Write-Host '   sudo asks for it when this script installs Docker Engine.'
+        if (-not ($Yes -or $Update)) {
+            $a = Read-Host 'Set up WSL with Ubuntu now? [Y/n]'
+            if ($a -and $a -notmatch '^(y|yes)$') { Write-Host 'Stopped: nothing was changed.'; Stop-Script 0 }
+        }
+        wsl.exe --install -d Ubuntu
+        $list = Get-WslDistros
+        if (-not $list) {
+            Write-Host "`nWSL is not ready yet. If Windows asked for a restart, restart, open Ubuntu once from the Start menu" -ForegroundColor Yellow
+            Write-Host 'to create your Linux user, then run this script again.' -ForegroundColor Yellow
+            Stop-Script 1
+        }
+        $Distro = 'Ubuntu'
+    }
+    if (-not $Distro) {
+        $Distro = if ($list.Count -gt 1) { $list[(Read-Choice 'Which WSL distribution?' $list) - 1] } else { $list[0] }
+    }
+}
+if (-not $Path) {
+    $def = if ($Target -eq 'Wsl') { '~/devtools' } else { 'C:\DevTools' }
+    $Path = if ($Update) { $def } else { Read-Host "`nInstall folder [$def]" }
+    if (-not $Path) { $Path = $def }
+}
+if ($All) { $Tools = $Names }
+if (-not $Tools) {
+    $c = Read-Choice 'Which tools?' @("All of them ($($Names.Count))", 'Let me pick')
+    $Tools = if ($c -eq 1) { $Names } else { Select-Tools @() }
+}
+$Tools = @($Tools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$unknown = @($Tools | Where-Object { $Names -notcontains $_ })
+if ($unknown) { throw "Unknown tool(s): $($unknown -join ', '). Known: $($Names -join ', ')" }
+$Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order
+
+# --- the plan ----------------------------------------------------------------------------------------------------
+$whereText = if ($Target -eq 'Wsl') { "WSL distribution $Distro, folder $Path" } else { "Windows folder $Path (commands in $Path\bin)" }
+Write-Banner "Plan: $($Tools.Count) tool(s) into $whereText"
+Write-Host 'For each tool: get the code (clone, or pull if already there), then:'
+for ($i = 0; $i -lt $Tools.Count; $i++) {
+    Write-Host ("  {0,2}. {1,-16} {2}" -f ($i + 1), $Tools[$i], $Catalog[$Tools[$i]].$Target)
+}
+if (-not ($Yes -or $Update)) {
+    $a = Read-Host "`nGo ahead? [Y/n]"
+    if ($a -and $a -notmatch '^(y|yes)$') { Write-Host 'Stopped: nothing was changed.'; Stop-Script 0 }
+}
+
+# Saved before installing, so a run that fails part way can be retried with -Update.
+[pscustomobject]@{ Target = $Target; Path = $Path; Distro = $Distro; Tools = $Tools } |
+    ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
+Write-Note "Choices saved to $SettingsFile"
+
+# --- WSL ---------------------------------------------------------------------------------------------------------
+function Install-InWsl {
+    $bash = @'
+set -uo pipefail
+ORIG_ARGS=("$@")
+ROOT="${1#path=}"; ROOT="${ROOT/#\~/$HOME}"; shift   # "path=" stops PowerShell expanding a leading ~
+TOTAL=$#
+C='\033[36m'; D='\033[2m'; G='\033[32m'; R='\033[31m'; Y='\033[33m'; N='\033[0m'
+sub()  { echo -e "  > $*"; }
+note() { echo -e "    ${D}$*${N}"; }
+warn() { echo -e "    ${Y}! $*${N}"; }
+err()  { echo -e "    ${R}!! $*${N}"; }
+fmt()  { local s=$1; if [ "$s" -ge 60 ]; then printf '%dm %02ds' $((s/60)) $((s%60)); else printf '%ds' "$s"; fi; }
+
+echo; echo -e "${C}== Checking what WSL has${N}"
+mkdir -p "$ROOT" "$HOME/.local/bin"
+command -v git >/dev/null || { err "git is missing: sudo apt install -y git"; exit 1; }
+sub "git: $(git --version)"
+export GIT_TERMINAL_PROMPT=0
+# No git credential helper in WSL: use Windows' Git Credential Manager for these clones and pulls (private repos).
+GITC=()
+if [ -z "$(git config --get credential.helper 2>/dev/null)" ]; then
+  for g in "/mnt/c/Program Files/Git/mingw64/bin/git-credential-manager.exe" "/mnt/c/Program Files/Git/mingw64/libexec/git-core/git-credential-manager.exe"; do
+    if [ -x "$g" ]; then GITC=(-c "credential.helper=${g// /\\ }"); break; fi
+  done
+fi
+if [ ${#GITC[@]} -gt 0 ]; then sub "git sign-in: Windows Git Credential Manager"; else sub "git sign-in: $(git config --get credential.helper || echo 'none (private repos will fail: gh auth login && gh auth setup-git)')"; fi
+
+# --- Docker Engine in WSL (never Docker Desktop) ---
+DOCKER=no
+WANT_DOCKER=no
+for t in "$@"; do case "$t" in groma|sbom-review-kit|techwright|arch-text|bpmn-text) WANT_DOCKER=yes;; esac; done
+
+docker_kind() {  # none | windows (Docker Desktop's copy on the Windows PATH) | desktop (its WSL integration) | engine
+  hash -r
+  local d; d=$(readlink -f "$(command -v docker 2>/dev/null)" 2>/dev/null)
+  case "$d" in
+    "") echo none;;
+    */docker-desktop/*|/mnt/wsl/*) echo desktop;;
+    /mnt/*) echo windows;;
+    *) if docker info --format '{{.OperatingSystem}}' 2>/dev/null | grep -qi 'docker desktop'; then echo desktop; else echo engine; fi;;
+  esac
+}
+
+install_engine() {
+  . /etc/os-release
+  case "${ID:-}" in ubuntu|debian) ;; *) err "Installing Docker Engine is only automated on Ubuntu/Debian (this is ${ID:-unknown}). Install it by hand: https://docs.docker.com/engine/install/"; return 1;; esac
+  sub "Installing Docker Engine from Docker's apt repository (sudo will ask for your Linux password)"
+  sudo apt-get update -q && sudo apt-get install -y -q ca-certificates curl || return 1
+  sudo install -m 0755 -d /etc/apt/keyrings
+  sudo curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc && sudo chmod a+r /etc/apt/keyrings/docker.asc || return 1
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID ${UBUNTU_CODENAME:-$VERSION_CODENAME} stable" \
+    | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+  sudo apt-get update -q && sudo apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
+}
+
+ensure_docker() {
+  case "$(docker_kind)" in
+    desktop)
+      err "docker here is Docker Desktop's WSL integration. These tools use Docker Engine installed in WSL instead."
+      err "In Docker Desktop: Settings > Resources > WSL integration > turn this distro off (or uninstall Docker Desktop), then run wsl --shutdown and this script again."
+      return 1;;
+    none|windows)
+      [ "$(docker_kind)" = windows ] && note "the only docker found is Docker Desktop's Windows copy ($(command -v docker)): not used"
+      install_engine || { err "Docker Engine install failed"; return 1; };;
+  esac
+  [ "$(docker_kind)" = engine ] || { err "docker is still not Docker Engine in WSL ($(command -v docker))"; return 1; }
+  docker compose version >/dev/null 2>&1 || { sub "Installing the docker compose plugin"; sudo apt-get install -y -q docker-compose-plugin || return 1; }
+  if ! pgrep -x dockerd >/dev/null; then
+    sub "Starting the Docker service"
+    if [ "$(ps -p 1 -o comm=)" = systemd ]; then sudo systemctl enable --now docker; else sudo service docker start; fi || { err "could not start Docker"; return 1; }
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/run/docker.sock ] && break; sleep 1; done
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    if ! id -nG | grep -qw docker && ! getent group docker | grep -qw "$(id -un)"; then
+      sub "Adding $(id -un) to the docker group (so docker runs without sudo)"
+      sudo usermod -aG docker "$(id -un)" || return 1
+    fi
+    if [ -z "${DEVTOOLS_REEXEC:-}" ]; then
+      sub "Re-running with the docker group active"
+      export DEVTOOLS_REEXEC=1
+      exec sg docker -c "bash $(printf '%q ' "$0" "${ORIG_ARGS[@]}")"
+    fi
+    err "docker still does not answer: run wsl --shutdown in Windows, then this script again"; return 1
+  fi
+  DOCKER=yes
+}
+
+if [ "$WANT_DOCKER" = yes ]; then
+  ensure_docker && sub "docker: $(docker --version) (Docker Engine in WSL)" || sub "docker: NOT available (the Docker tools will fail, see above)"
+else
+  sub "docker: not needed for these tools"
+fi
+if command -v python3 >/dev/null; then sub "python: $(python3 --version)"; else sub "python: missing (sudo apt install -y python3 python3-venv)"; fi
+sub "install folder: $ROOT"
+
+need_docker() {
+  [ "$DOCKER" = yes ] && return 0
+  err "Docker Engine is not available in this distro (see 'Checking what WSL has' above)"
+  return 1
+}
+
+free_port() {  # the first port from $1 up that nothing listens on
+  local p=$1
+  while ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$p\$"; do p=$((p+1)); done
+  [ "$p" = "$1" ] || note "port $1 is in use, so this one gets $p" >&2   # stderr: stdout is the port
+  echo "$p"
+}
+
+get() {  # clone or pull markbac/$1 into $ROOT/$1, then cd there
+  local d="$ROOT/$1"
+  if [ ! -d "$d/.git" ]; then
+    sub "Getting the code: cloning github.com/markbac/$1"
+    git "${GITC[@]}" clone -q "https://github.com/markbac/$1.git" "$d" || { err "clone failed. A private repo needs read access and git sign-in (see above)."; return 1; }
+  elif [ -n "$(git -C "$d" status --porcelain --untracked-files=no)" ]; then
+    sub "Getting the code: $1 has local changes, so it is NOT pulled; rebuilding what is there"
+  else
+    local before; before=$(git -C "$d" rev-parse --short HEAD)
+    sub "Getting the code: git pull in $d"
+    git "${GITC[@]}" -C "$d" pull -q --ff-only || warn "pull failed, using what is there"
+    local after; after=$(git -C "$d" rev-parse --short HEAD)
+    if [ "$before" = "$after" ]; then note "already up to date ($after)"; else note "updated $before -> $after:"; git -C "$d" log --oneline "$before..$after" | head -10 | sed 's/^/      /'; fi
+  fi
+  cd "$d"
+}
+
+make_venv() {  # every Python tool gets its own .venv in its folder; nothing goes into the system Python
+  command -v python3 >/dev/null || { err "python3 is missing: sudo apt install -y python3 python3-venv"; return 1; }
+  if [ -x "$1/.venv/bin/python" ]; then sub "Python virtual environment: $1/.venv (already there)"; return 0; fi
+  sub "Making a Python virtual environment: $1/.venv"
+  python3 -m venv "$1/.venv" || { err "no venv: sudo apt install -y python3-venv"; return 1; }
+}
+
+venv_install() {  # $1 = folder, rest = commands to link into ~/.local/bin
+  local d="$ROOT/$1"; shift
+  make_venv "$d" || return 1
+  sub "Installing the Python package and its dependencies (pip)"
+  "$d/.venv/bin/pip" install -q --upgrade pip && "$d/.venv/bin/pip" install -q -e "$d" || { err "pip install failed"; return 1; }
+  sub "Adding command(s) to ~/.local/bin: $*"
+  for c in "$@"; do ln -sf "$d/.venv/bin/$c" "$HOME/.local/bin/$c"; done
+}
+
+setenv() {  # setenv FILE KEY VALUE
+  touch "$1"
+  if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >> "$1"; fi
+}
+envval() { grep -oP "^$2=\K.*" "$1" 2>/dev/null || echo "$3"; }
+
+compose_up() {
+  sub "Building the image and (re)starting the container (can take a few minutes; Docker's output follows)"
+  docker compose up -d --build || { err "docker compose failed"; return 1; }
+}
+
+USE=""
+t_groma() {
+  get groma && need_docker || return 1
+  if [ ! -f .env ]; then p=$(free_port 8765); sub "Writing settings: .env (port $p)"; printf 'GROMA_PORT=%s\nGROMA_UID=%s\nGROMA_GID=%s\n' "$p" "$(id -u)" "$(id -g)" > .env; fi
+  compose_up || return 1
+  USE="http://localhost:$(envval .env GROMA_PORT 8765)"
+  note "New requirements repository? Once: cd $ROOT/groma && docker compose run --rm groma req init defaults --repo /repo --id my-reqs --title 'My requirements'"
+  note "then: docker compose run --rm groma req user add admin --role admin --repo /repo && docker compose restart"
+}
+t_codelens()  { get codelens  && venv_install codelens codelens && USE="codelens --help"; }
+t_omni-uart() {
+  get omni-uart && venv_install omni-uart omni-uart || return 1
+  USE="omni-uart --help"
+  note "Serial ports in WSL need usbipd-win (usbipd attach --wsl), or use the Windows folder install."
+}
+t_sbom-review-kit() {
+  get sbom-review-kit && need_docker || return 1
+  if [ ! -f .env ]; then p=$(free_port 8766); sub "Writing settings: .env (port $p)"; printf 'SBOM_PORT=%s\nSBOM_ALLOWED_HOSTS=\nSBOM_UID=%s\nSBOM_GID=%s\n' "$p" "$(id -u)" "$(id -g)" > .env; fi
+  if [ ! -d data ]; then sub "Making data/ from the example product"; mkdir -p data && cp -r examples/. data/; fi
+  compose_up || return 1
+  USE="http://localhost:$(envval .env SBOM_PORT 8766)"
+}
+t_techwright() {
+  get techwright && need_docker || return 1
+  cd deploy/web
+  if [ ! -f .env ]; then
+    sub "First install: writing settings (deploy/web/.env), data in ~/techwright-data, a random admin password"
+    bash deploy.sh --no-pull >/dev/null   # writes .env and stops
+    setenv .env TECHWRIGHT_DATA "$HOME/techwright-data"
+    setenv .env TECHWRIGHT_WEB_PORT "$(free_port 8888)"
+    setenv .env TECHWRIGHT_WEB_PASSWORD "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
+    chmod 600 .env
+    note "Sign in as admin with TECHWRIGHT_WEB_PASSWORD from $ROOT/techwright/deploy/web/.env, then change it."
+    note "The first build of the tool image takes 5 to 30 minutes and about 5 GB."
+  fi
+  sub "Running techwright's deploy.sh (builds what changed, restarts)"
+  bash deploy.sh --no-pull || { err "deploy.sh failed"; return 1; }
+  USE="http://localhost:$(envval .env TECHWRIGHT_WEB_PORT 8888)"
+}
+t_pr-pull() {
+  get pr-pull || return 1
+  make_venv "$ROOT/pr-pull" || return 1   # standard library only: nothing to pip install
+  sub "Adding the pr_pull command to ~/.local/bin (runs with its .venv)"
+  printf '#!/usr/bin/env bash\nexec "%s/.venv/bin/python" "%s/pr_pull.py" "$@"\n' "$ROOT/pr-pull" "$ROOT/pr-pull" > "$HOME/.local/bin/pr_pull"
+  chmod +x "$HOME/.local/bin/pr_pull"
+  USE="pr_pull --help"
+}
+t_journey-map() {
+  get journey-map || return 1
+  USE="open $(wslpath -w "$ROOT/journey-map/journey_builder.html" 2>/dev/null || echo "$ROOT/journey-map/journey_builder.html")"
+}
+t_arch-text() {
+  get arch-text && need_docker || return 1
+  sub "Building the arch-text image (can take a few minutes; Docker's output follows)"
+  docker build -t arch-text:latest . || { err "docker build failed"; return 1; }
+  sub "Adding the arch-text command to ~/.local/bin (runs the image on the current folder)"
+  printf '#!/usr/bin/env bash\nexec docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/work" arch-text:latest "$@"\n' > "$HOME/.local/bin/arch-text"
+  chmod +x "$HOME/.local/bin/arch-text"
+  USE="arch-text --help"
+}
+t_bpmn-text() {
+  get bpmn-text && need_docker || return 1
+  if [ ! -f .env ]; then p=$(free_port 8080); sub "Writing settings: .env (port $p)"; echo "BPMN_TEXT_PORT=$p" > .env; fi
+  compose_up || return 1
+  USE="http://localhost:$(envval .env BPMN_TEXT_PORT 8080)"
+}
+
+results=(); failed=0; i=0
+for t in "$@"; do
+  i=$((i+1)); USE=""; start=$SECONDS
+  echo; echo -e "${C}[$i/$TOTAL] $t${N}"
+  if "t_$t"; then
+    took=$(fmt $((SECONDS-start))); echo -e "  ${G}OK $t ($took)${N}"; results+=("OK|$t|$took|$USE")
+  else
+    took=$(fmt $((SECONDS-start))); echo -e "  ${R}FAILED $t ($took) - see the messages above${N}"; results+=("FAILED|$t|$took|see the messages under [$i/$TOTAL] above"); failed=$((failed+1))
+  fi
+  cd "$ROOT"
+done
+
+echo; echo -e "${C}== Summary${N}"
+for r in "${results[@]}"; do
+  IFS='|' read -r st name took use <<< "$r"
+  col=$G; [ "$st" = OK ] || col=$R
+  printf "  ${col}%-7s${N} %-16s %8s   %s\n" "$st" "$name" "$took" "$use"
+done
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo; warn "~/.local/bin is not on PATH. Run: echo 'export PATH=\$HOME/.local/bin:\$PATH' >> ~/.bashrc";; esac
+[ $failed -eq 0 ] || exit 1
+'@
+    $wslArgs = @(); if ($Distro) { $wslArgs = @('-d', $Distro) }
+    # The script goes to a temp file with LF line endings and runs from there, so prompts (sudo, git) reach this console.
+    $tmp = Join-Path $env:TEMP "install-devtools-$PID.sh"
+    [IO.File]::WriteAllText($tmp, ($bash -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+    $linuxTmp = (& wsl.exe @wslArgs -- wslpath -a ($tmp -replace '\\', '/')).Trim()
+    & wsl.exe @wslArgs --cd '~' -- bash $linuxTmp "path=$Path" @Tools
+    $script:ExitCode = $LASTEXITCODE
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+}
+
+# --- Windows folder ----------------------------------------------------------------------------------------------
+function Get-Repo([string]$Name) {
+    $d = Join-Path $Path $Name
+    if (-not (Test-Path (Join-Path $d '.git'))) {
+        Write-Sub "Getting the code: cloning github.com/markbac/$Name"
+        git clone -q "https://github.com/markbac/$Name.git" $d | Out-Host
+        if ($LASTEXITCODE) { throw 'clone failed (a private repo needs read access: sign in with Git Credential Manager, or gh auth login)' }
+    }
+    elseif (git -C $d status --porcelain --untracked-files=no) {
+        Write-Sub "Getting the code: $Name has local changes, so it is NOT pulled; rebuilding what is there"
+    }
+    else {
+        $before = git -C $d rev-parse --short HEAD
+        Write-Sub "Getting the code: git pull in $d"
+        git -C $d pull -q --ff-only | Out-Host
+        if ($LASTEXITCODE) { Write-Warning 'pull failed, using what is there' }
+        $after = git -C $d rev-parse --short HEAD
+        if ($before -eq $after) { Write-Note "already up to date ($after)" }
+        else { Write-Note "updated $before -> ${after}:"; git -C $d log --oneline "$before..$after" | Select-Object -First 10 | ForEach-Object { Write-Note "  $_" } }
+    }
+    return $d
+}
+
+function Find-Python {
+    foreach ($c in @(@('py', '-3'), @('python'))) {
+        try {
+            $v = & $c[0] $c[1..9] -c 'import sys; print(sys.version_info >= (3, 11))' 2>$null
+            if ($v -eq 'True') { return , $c }
+        } catch {}
+    }
+    throw 'Python 3.11 or later is needed: winget install Python.Python.3.13'
+}
+
+# Every Python tool gets its own .venv in its folder; nothing goes into the system Python.
+function New-Venv([string]$Dir) {
+    $venvPy = Join-Path $Dir '.venv\Scripts\python.exe'
+    if (Test-Path $venvPy) { Write-Sub "Python virtual environment: $Dir\.venv (already there)" }
+    else {
+        Write-Sub "Making a Python virtual environment: $Dir\.venv"
+        $py = Find-Python
+        & $py[0] $py[1..9] -m venv (Join-Path $Dir '.venv'); if ($LASTEXITCODE) { throw 'venv failed' }
+    }
+    return $venvPy
+}
+
+function Install-Venv([string]$Dir, [string[]]$Commands) {
+    $venvPy = New-Venv $Dir
+    Write-Sub 'Installing the Python package and its dependencies (pip)'
+    & $venvPy -m pip install -q --upgrade pip
+    & $venvPy -m pip install -q -e $Dir; if ($LASTEXITCODE) { throw 'pip install failed' }
+    Write-Sub "Adding command(s) to ${Bin}: $($Commands -join ', ')"
+    foreach ($c in $Commands) { New-Shim $c "`"$(Join-Path $Dir ".venv\Scripts\$c.exe")`" %*" }
+}
+
+function New-Shim([string]$Name, [string]$Line) {
+    Set-Content -Path (Join-Path $Bin "$Name.cmd") -Value "@echo off`r`n$Line" -Encoding Ascii
+}
+
+function Assert-Node {
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw 'Node.js is needed: winget install OpenJS.NodeJS.LTS' }
+}
+
+# Each returns how to use the tool, shown in the summary.
+$FolderInstall = @{
+    'groma' = {
+        $d = Get-Repo 'groma'
+        Write-Sub "Running groma's own update script (venv, packages, web UI build, tool checks)"
+        & (Join-Path $d 'scripts\update.ps1') -NoPull -NoPath | Out-Host
+        Write-Sub "Adding req and groma to $Bin"
+        foreach ($c in 'req', 'groma') { New-Shim $c "`"$(Join-Path $d ".venv\Scripts\$c.exe")`" %*" }
+        'req --help; web UI: req serve (in a requirements repo)'
+    }
+    'codelens'        = { Install-Venv (Get-Repo 'codelens') @('codelens'); 'codelens --help' }
+    'sbom-review-kit' = {
+        Install-Venv (Get-Repo 'sbom-review-kit') @('sbom-generate', 'sbom-review-report', 'sbom-ui', 'sbom-compare', 'sbom-check-upstream', 'sbom-check-vulns')
+        'sbom-ui (web UI), sbom-generate --help'
+    }
+    'techwright' = {
+        Install-Venv (Get-Repo 'techwright') @('techwright')
+        'techwright doctor (shows which external tools, e.g. pandoc, it still needs)'
+    }
+    'omni-uart' = { Install-Venv (Get-Repo 'omni-uart') @('omni-uart'); 'omni-uart --help' }
+    'pr-pull' = {
+        $d = Get-Repo 'pr-pull'
+        $venvPy = New-Venv $d   # standard library only: nothing to pip install
+        Write-Sub "Adding the pr_pull command to $Bin (runs with its .venv)"
+        New-Shim 'pr_pull' "`"$venvPy`" `"$(Join-Path $d 'pr_pull.py')`" %*"
+        'pr_pull --help'
+    }
+    'journey-map' = {
+        $d = Get-Repo 'journey-map'
+        Write-Sub "Adding the journey-map command to $Bin (opens journey_builder.html)"
+        New-Shim 'journey-map' "start `"`" `"$(Join-Path $d 'journey_builder.html')`""
+        "journey-map, or open $(Join-Path $d 'journey_builder.html')"
+    }
+    'arch-text' = {
+        Assert-Node
+        $d = Get-Repo 'arch-text'
+        Push-Location $d
+        try {
+            Write-Sub 'Installing npm packages (npm ci)'
+            npm ci --no-audit --no-fund | Out-Host; if ($LASTEXITCODE) { throw 'npm ci failed' }
+            Write-Sub 'Building (npm run build)'
+            npm run build | Out-Host; if ($LASTEXITCODE) { throw 'build failed' }
+            Write-Sub 'Getting Chromium for SVG/PNG export (first time only downloads it)'
+            node node_modules/playwright-core/cli.js install chromium | Out-Host
+        } finally { Pop-Location }
+        Write-Sub "Adding the arch-text command to $Bin"
+        New-Shim 'arch-text' "node `"$(Join-Path $d 'dist\cli.js')`" %*"
+        'arch-text --help'
+    }
+    'bpmn-text' = {
+        Assert-Node
+        $d = Get-Repo 'bpmn-text'
+        Write-Sub "Running bpmn-text's own update script (npm ci, Chromium, build, bpmn-text command, self-check)"
+        & (Join-Path $d 'scripts\update.ps1') -NoPull | Out-Host
+        "bpmn-text --help; editor: $(Join-Path $d 'scripts\update.ps1') -NoPull -Serve"
+    }
+}
+
+function Install-InFolder {
+    Write-Host "`n== Checking what this PC has" -ForegroundColor Cyan
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'git is needed: winget install Git.Git' }
+    Write-Sub "git: $(git --version)"
+    $pyText = try { $p = Find-Python; (& $p[0] $p[1..9] --version) } catch { 'not found (Python tools will fail: winget install Python.Python.3.13)' }
+    Write-Sub "python: $pyText"
+    $nodeText = if (Get-Command node -ErrorAction SilentlyContinue) { "node $(node --version)" } else { 'not found (arch-text and bpmn-text will fail: winget install OpenJS.NodeJS.LTS)' }
+    Write-Sub "node: $nodeText"
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    $script:Bin = Join-Path $Path 'bin'
+    New-Item -ItemType Directory -Force -Path $Bin | Out-Null
+    Write-Sub "install folder: $Path"
+
+    $results = @()
+    for ($i = 0; $i -lt $Tools.Count; $i++) {
+        $t = $Tools[$i]
+        Write-ToolHeader ($i + 1) $Tools.Count $t $Catalog[$t].Folder
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $use = @(& $FolderInstall[$t])[-1]
+            Write-Host "  OK $t ($(Format-Time $sw.Elapsed))" -ForegroundColor Green
+            $results += [pscustomobject]@{ Result = 'OK'; Tool = $t; Time = (Format-Time $sw.Elapsed); Use = $use }
+        }
+        catch {
+            Write-Host "  FAILED $t ($(Format-Time $sw.Elapsed)): $_" -ForegroundColor Red
+            $results += [pscustomobject]@{ Result = 'FAILED'; Tool = $t; Time = (Format-Time $sw.Elapsed); Use = "$_" }
+        }
+    }
+
+    Write-Host "`n== Summary" -ForegroundColor Cyan
+    foreach ($r in $results) {
+        $col = if ($r.Result -eq 'OK') { 'Green' } else { 'Red' }
+        Write-Host ('  {0,-7}' -f $r.Result) -ForegroundColor $col -NoNewline
+        Write-Host (' {0,-16} {1,8}   {2}' -f $r.Tool, $r.Time, $r.Use)
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($userPath -split ';') -notcontains $Bin) {
+        [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';'), $Bin) -join ';'), 'User')
+        Write-Host "`nAdded $Bin to your user PATH: open a new terminal to use the commands." -ForegroundColor Yellow
+    }
+    if ($results | Where-Object Result -ne 'OK') { $script:ExitCode = 1 }
+}
+
+# --- run ---------------------------------------------------------------------------------------------------------
+$script:ExitCode = 0
+$total = [Diagnostics.Stopwatch]::StartNew()
+if ($Target -eq 'Wsl') { Install-InWsl } else { Install-InFolder }
+
+$verdict = if ($script:ExitCode -eq 0) { 'Finished' } else { 'Finished with failures (see the summary)' }
+Write-Banner "$verdict in $(Format-Time $total.Elapsed)"
+Write-Host 'Run this script again any time to update the tools (Enter at the first question, or -Update).'
+Stop-Script $script:ExitCode
