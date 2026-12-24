@@ -20,8 +20,8 @@
     WSL (-Target Wsl), in ~/devtools by default:
         groma            Docker container, http://localhost:8765
         sbom-review-kit  Docker container, http://localhost:8766
-        bpmn-text        Docker container (web editor), http://localhost:8080
-        techwright       Docker container (techwright web), http://localhost:8888
+        bpmn-text        Docker container (web editor), http://localhost:8080; not installed unless you choose it
+        techwright       Docker container (techwright web), http://localhost:8888, with its diagram editor at /diagrams
         arch-text        Docker image, plus an `arch-text` command that runs it on the current folder
         codelens, omni-uart   a Python virtual environment each, commands in ~/.local/bin
         pr-pull          a Python virtual environment (standard library only), `pr_pull` in ~/.local/bin
@@ -66,7 +66,7 @@
     The tools to install or update, such as groma,codelens. Skips the question.
 
 .PARAMETER All
-    All the tools. Skips the question.
+    All the tools, bpmn-text included. Skips the question.
 
 .PARAMETER Update
     Update the saved tools in the saved place with no questions (for a scheduled task, say).
@@ -209,8 +209,8 @@ $Catalog = [ordered]@{
     'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews'
                            Wsl = 'Docker container on http://localhost:8766'
                            Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
-    'techwright'      = @{ Desc = 'Markdown to Word/PowerPoint/PDF/HTML'
-                           Wsl = 'techwright web in Docker on http://localhost:8888 (first build ~5 GB, 5-30 min)'
+    'techwright'      = @{ Desc = 'Markdown to Word/PowerPoint/PDF/HTML, with a web editor for documents and diagrams'
+                           Wsl = 'techwright web in Docker on http://localhost:8888, diagram editor at /diagrams (first build ~5 GB, 5-30 min)'
                            Folder = 'Python venv; techwright command (its conversions use Docker Engine in WSL)' }
     'pr-pull'         = @{ Desc = 'review ADO/GitHub/GitLab pull requests locally'
                            Wsl = 'Python venv (standard library only); pr_pull command'
@@ -351,6 +351,7 @@ echo "bpmn-text|$(port "$R/bpmn-text/.env" BPMN_TEXT_PORT 8080)|$(up "$R/bpmn-te
                 $now = if (-not $st) { 'unknown (WSL did not answer)' } elseif ($st[2] -eq 'running') { 'running' } elseif ($st[2] -eq 'missing') { 'not installed' } else { 'stopped: see [Containers](#containers-in-wsl)' }
                 $name = if ($t -eq 'techwright') { 'techwright web' } elseif ($t -eq 'bpmn-text') { 'bpmn-text editor' } else { $t }
                 $L.Add("| $name | [http://localhost:$port](http://localhost:$port) | $now | Docker in WSL ($D) |")
+                if ($t -eq 'techwright') { $L.Add("| techwright web: diagram editor (BPMN, arch-text, Mermaid, PlantUML and more) | [http://localhost:$port/diagrams](http://localhost:$port/diagrams) | $now | Docker in WSL ($D) |") }
             }
             else {
                 $how = switch ($t) {
@@ -617,8 +618,12 @@ if ($Path) {   # -Path is the folder of a single place
 # --- which tools -------------------------------------------------------------------------------------------------
 if ($All) { $Tools = $Names }
 if (-not $Tools) {
-    $c = Read-Choice 'Which tools?' @("All of them ($($Names.Count))", 'Let me pick')
-    $Tools = if ($c -eq 1) { $Names } else { Select-Tools @() }
+    # techwright web (in WSL) edits BPMN too, so bpmn-text's own editor is extra there. A Windows folder has no techwright web.
+    $usual = @($Names | Where-Object { $Target -eq 'Folder' -or $_ -ne 'bpmn-text' })
+    $options = if ($Target -eq 'Folder') { "All of them ($($Names.Count))", 'Let me pick' }
+               else { "All but bpmn-text ($($usual.Count)): techwright web edits BPMN diagrams too", 'Let me pick', "All of them ($($Names.Count)), with bpmn-text's own web editor" }
+    $c = Read-Choice 'Which tools?' $options
+    $Tools = switch ($c) { 1 { $usual } 2 { Select-Tools @() } 3 { $Names } }
 }
 $Tools = @($Tools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 # Old names: codelens-misra was a tool of its own for a while; it now comes with codelens.
@@ -1339,13 +1344,16 @@ http() {  # waits up to W seconds for an answer: a sign-in page or redirect coun
     [ $SECONDS -ge $end ] && { echo "${c:-000}"; return 1; }; sleep 3
   done
 }
-web() {  # tool, compose folder, port variable, default port
-  local d="$R/$2" p s
+web() {  # tool, compose folder, port variable, default port, and a page of it to check too
+  local d="$R/$2" p s c
   [ -d "$d" ] || { echo "$1|FAIL|not installed in $d"; return; }
   p=$(port "$d/.env" "$3" "$4")
   s=$(cd "$d" && docker compose ps --format '{{.State}}' 2>/dev/null | sort -u | tr '\n' ' ')
   case "$s" in *running*) ;; *) echo "$1|FAIL|container not running (${s:-no container}): wsl --cd $d -- docker compose up -d; logs: docker compose logs"; return;; esac
-  if c=$(http "http://localhost:$p/"); then echo "$1|OK|http://localhost:$p answers ($c)"; else echo "$1|FAIL|http://localhost:$p does not answer ($c); logs: wsl --cd $d -- docker compose logs"; fi
+  c=$(http "http://localhost:$p/") || { echo "$1|FAIL|http://localhost:$p does not answer ($c); logs: wsl --cd $d -- docker compose logs"; return; }
+  [ -z "${5:-}" ] && { echo "$1|OK|http://localhost:$p answers ($c)"; return; }
+  c=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "http://localhost:$p$5")   # 401 or 404: a version without the page
+  case "$c" in 2??|3??) echo "$1|OK|http://localhost:$p and $5 answer ($c)" ;; *) echo "$1|FAIL|http://localhost:$p answers, but not its page $5 ($c): $1 may be an old version, so update it" ;; esac
 }
 cli() {  # tool, command
   command -v "$2" >/dev/null || { echo "$1|FAIL|command $2 not found in ~/.local/bin"; return; }
@@ -1354,7 +1362,7 @@ cli() {  # tool, command
 for t in "$@"; do case "$t" in
   groma) web groma groma GROMA_PORT 8765 ;;
   sbom-review-kit) web sbom-review-kit sbom-review-kit SBOM_PORT 8766 ;;
-  techwright) web techwright techwright/deploy/web TECHWRIGHT_WEB_PORT 8888 ;;
+  techwright) web techwright techwright/deploy/web TECHWRIGHT_WEB_PORT 8888 /diagrams ;;
   bpmn-text) web bpmn-text bpmn-text BPMN_TEXT_PORT 8080 ;;
   journey-map) [ -f "$R/journey-map/journey_builder.html" ] && echo "journey-map|OK|journey_builder.html is there" || echo "journey-map|FAIL|$R/journey-map/journey_builder.html missing" ;;
   codelens) cli codelens codelens ;; omni-uart) cli omni-uart omni-uart ;; pr-pull) cli pr-pull pr_pull ;; arch-text) cli arch-text arch-text ;;
