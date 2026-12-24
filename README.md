@@ -39,7 +39,8 @@ It asks:
       Windows folder.
    2. **Everything in WSL.**
    3. **Everything in a Windows folder**, with no containers.
-2. **Which tools:** all of them, or pick some by number or name.
+2. **Which tools:** all but bpmn-text (the default; all of them in a Windows folder install), all of them, or
+   pick some by number or name.
 3. **The folders it needs:** a Linux folder in WSL (`~/devtools`; a Windows path such as `C:\...` is refused,
    because WSL tools must live on Linux's own disk) and/or a Windows folder (`C:\DevTools`).
 
@@ -120,7 +121,7 @@ set up when something goes there.
 |---|---|---|
 | groma | Docker container | http://localhost:8765 |
 | sbom-review-kit | Docker container | http://localhost:8766 |
-| bpmn-text | Docker container (web editor) | http://localhost:8080 |
+| bpmn-text (when chosen) | Docker container (web editor) | http://localhost:8080 |
 | techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888, diagram editor at http://localhost:8888/diagrams |
 | arch-text | Docker image + `arch-text` command (edit and view its `.archt` files in the techwright web diagram editor, http://localhost:8888/diagrams) | `arch-text --help` |
 | codelens, omni-uart | Python virtual environment each (codelens with `[python]`) | `codelens`, `omni-uart` |
@@ -128,9 +129,10 @@ set up when something goes there.
 | pr-pull | Python virtual environment (standard library only) | `pr_pull` |
 | journey-map | files only | open `journey_builder.html` |
 
-**bpmn-text's own editor is still installed by default.** The techwright web diagram editor also edits BPMN, so
-you can leave bpmn-text out when you pick tools. Keep it for a BPMN editor without techwright's large first
-build. In a Windows folder, bpmn-text also gives you the `bpmn-text` command.
+**bpmn-text's own editor is not installed in WSL by default**, because the techwright web diagram editor edits BPMN
+too. Choose it for a BPMN editor without techwright's large first build, or use `-All`. If you have it already,
+updating the same tools keeps updating it, and nothing is uninstalled. An install only in a Windows folder has no techwright web, so bpmn-text is still in its
+default, with the `bpmn-text` command.
 
 If a port is already taken on the first install, the next free one is used, and shown in the summary.
 Commands go in `~/.local/bin`.

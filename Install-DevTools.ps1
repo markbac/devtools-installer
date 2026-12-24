@@ -20,7 +20,7 @@
     WSL (-Target Wsl), in ~/devtools by default:
         groma            Docker container, http://localhost:8765
         sbom-review-kit  Docker container, http://localhost:8766
-        bpmn-text        Docker container (web editor), http://localhost:8080
+        bpmn-text        Docker container (web editor), http://localhost:8080; not installed unless you choose it
         techwright       Docker container (techwright web), http://localhost:8888, with its diagram editor at /diagrams
         arch-text        Docker image, plus an `arch-text` command that runs it on the current folder
         codelens, omni-uart   a Python virtual environment each, commands in ~/.local/bin
@@ -66,7 +66,7 @@
     The tools to install or update, such as groma,codelens. Skips the question.
 
 .PARAMETER All
-    All the tools. Skips the question.
+    All the tools, bpmn-text included. Skips the question.
 
 .PARAMETER Update
     Update the saved tools in the saved place with no questions (for a scheduled task, say).
@@ -618,8 +618,12 @@ if ($Path) {   # -Path is the folder of a single place
 # --- which tools -------------------------------------------------------------------------------------------------
 if ($All) { $Tools = $Names }
 if (-not $Tools) {
-    $c = Read-Choice 'Which tools?' @("All of them ($($Names.Count))", 'Let me pick')
-    $Tools = if ($c -eq 1) { $Names } else { Select-Tools @() }
+    # techwright web (in WSL) edits BPMN too, so bpmn-text's own editor is extra there. A Windows folder has no techwright web.
+    $usual = @($Names | Where-Object { $Target -eq 'Folder' -or $_ -ne 'bpmn-text' })
+    $options = if ($Target -eq 'Folder') { "All of them ($($Names.Count))", 'Let me pick' }
+               else { "All but bpmn-text ($($usual.Count)): techwright web edits BPMN diagrams too", 'Let me pick', "All of them ($($Names.Count)), with bpmn-text's own web editor" }
+    $c = Read-Choice 'Which tools?' $options
+    $Tools = switch ($c) { 1 { $usual } 2 { Select-Tools @() } 3 { $Names } }
 }
 $Tools = @($Tools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 # Old names: codelens-misra was a tool of its own for a while; it now comes with codelens.
