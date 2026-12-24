@@ -66,7 +66,9 @@ or the latest copy from GitHub when you started it straight from GitHub (the tas
 `~\.devtools-installer`).
 
 Each tool is cloned the first time and `git pull --ff-only`'d after that. A checkout with local changes is not
-pulled, only rebuilt.
+pulled, only rebuilt. If a tool's repository got a new history (codelens did when it went public), a checkout that
+shares no commit with it is moved to the new one, and the old code is kept on a branch named
+`before-new-history-<date>`.
 
 ## What goes where
 

@@ -475,7 +475,18 @@ get() {  # clone or pull markbac/$1 into $ROOT/$1, then cd there
   else
     local before; before=$(git -C "$d" rev-parse --short HEAD)
     sub "Getting the code: git pull in $d"
-    git "${GITC[@]}" -C "$d" pull -q --ff-only || warn "pull failed, using what is there"
+    if ! git "${GITC[@]}" -C "$d" pull -q --ff-only; then
+      # the repo's history was replaced (as codelens's was when it went public): no commit in common
+      # with the branch it tracks. Keep the old code on a branch, then move to the new history.
+      if git -C "$d" rev-parse -q --verify '@{u}' >/dev/null && ! git -C "$d" merge-base HEAD '@{u}' >/dev/null 2>&1; then
+        local keep; keep="before-new-history-$(date +%Y%m%d)"
+        git -C "$d" branch -f "$keep" HEAD
+        note "the repository's history was replaced upstream; the old code is kept on branch $keep"
+        git -C "$d" reset -q --hard '@{u}'
+      else
+        warn "pull failed, using what is there"
+      fi
+    fi
     local after; after=$(git -C "$d" rev-parse --short HEAD)
     if [ "$before" = "$after" ]; then note "already up to date ($after)"; else note "updated $before -> $after:"; git -C "$d" log --oneline "$before..$after" | head -10 | sed 's/^/      /'; fi
   fi
@@ -637,7 +648,20 @@ function Get-Repo([string]$Name) {
         $before = git -C $d rev-parse --short HEAD
         Write-Sub "Getting the code: git pull in $d"
         git -C $d pull -q --ff-only | Out-Host
-        if ($LASTEXITCODE) { Write-Warning 'pull failed, using what is there' }
+        if ($LASTEXITCODE) {
+            # the repo's history was replaced (as codelens's was when it went public): no commit in common
+            # with the branch it tracks. Keep the old code on a branch, then move to the new history.
+            git -C $d rev-parse -q --verify '@{u}' 2>$null | Out-Null
+            $hasUpstream = -not $LASTEXITCODE
+            git -C $d merge-base HEAD '@{u}' 2>$null | Out-Null
+            if ($hasUpstream -and $LASTEXITCODE) {
+                $keep = "before-new-history-$(Get-Date -Format yyyyMMdd)"
+                git -C $d branch -f $keep HEAD | Out-Host
+                Write-Note "the repository's history was replaced upstream; the old code is kept on branch $keep"
+                git -C $d reset -q --hard '@{u}' | Out-Host
+            }
+            else { Write-Warning 'pull failed, using what is there' }
+        }
         $after = git -C $d rev-parse --short HEAD
         if ($before -eq $after) { Write-Note "already up to date ($after)" }
         else { Write-Note "updated $before -> ${after}:"; git -C $d log --oneline "$before..$after" | Select-Object -First 10 | ForEach-Object { Write-Note "  $_" } }
