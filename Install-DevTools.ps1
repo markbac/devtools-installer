@@ -46,10 +46,18 @@
     the script uses Windows' Git Credential Manager when WSL's git has no credential helper of its own.
 
 .PARAMETER Target
-    Wsl or Folder. Asked when not given.
+    Both (the default choice): Docker container tools (groma, sbom-review-kit, techwright web, bpmn-text editor) in
+    WSL, every command-line tool in a Windows folder. Wsl: everything in WSL. Folder: everything in a Windows folder.
+    Asked when not given.
+
+.PARAMETER WslPath
+    With Both or Wsl: the Linux folder in WSL (default ~/devtools). A Windows path is refused.
+
+.PARAMETER FolderPath
+    With Both or Folder: the Windows folder (default C:\DevTools).
 
 .PARAMETER Path
-    Where the tools go. WSL: a Linux path (default ~/devtools). Folder: a Windows path (default C:\DevTools).
+    With -Target Wsl or Folder: the same as -WslPath or -FolderPath.
 
 .PARAMETER Distro
     The WSL distribution (default: asked when there is more than one).
@@ -92,8 +100,10 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Wsl', 'Folder')] [string]$Target,
+    [string]$Target,   # Both, Wsl or Folder (checked below: a ValidateSet would refuse clearing it on "Start over")
     [string]$Path,
+    [string]$WslPath,
+    [string]$FolderPath,
     [string]$Distro,
     [string[]]$Tools,
     [switch]$All,
@@ -105,6 +115,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Target -and $Target -notin 'Both', 'Wsl', 'Folder') { throw "-Target must be Both, Wsl or Folder (not '$Target')." }
 
 # Run as a file: exit with the code. Run as a script block (straight from GitHub): stop without closing the window.
 function Stop-Script([int]$Code) {
@@ -272,61 +283,55 @@ $saved = $null
 $reuse = $false
 if (Test-Path $SettingsFile) { $saved = Get-Content $SettingsFile -Raw | ConvertFrom-Json }
 
+# Tools that run as Docker containers. With -Target Both they go to WSL, and every other tool to a Windows folder.
+$ContainerTools = @('groma', 'sbom-review-kit', 'techwright', 'bpmn-text')
+
+function Use-Saved($S) {
+    # Older settings files had one Path, for their one place.
+    $script:Target = $S.Target
+    $script:WslPath = if ($S.WslPath) { $S.WslPath } elseif ($S.Target -eq 'Wsl') { $S.Path } else { $null }
+    $script:FolderPath = if ($S.FolderPath) { $S.FolderPath } elseif ($S.Target -eq 'Folder') { $S.Path } else { $null }
+    $script:Distro = $S.Distro
+    $script:reuse = $true
+}
+function Format-Where([string]$T, [string]$W, [string]$F, [string]$D) {
+    switch ($T) {
+        'Wsl'    { "WSL $D, $W" }
+        'Folder' { "Windows folder $F" }
+        'Both'   { "containers in WSL $D, $W; command-line tools in Windows folder $F" }
+    }
+}
+
 if ($Update) {
     if (-not $saved) { throw "Nothing saved yet ($SettingsFile): run the script once without -Update." }
-    $Target = $saved.Target; $Path = $saved.Path; $Distro = $saved.Distro; $Tools = @($saved.Tools); $reuse = $true
+    Use-Saved $saved
+    $Tools = @($saved.Tools)
     Write-Host 'Updating the saved tools (-Update).'
 }
 elseif ($saved -and -not $Target -and -not $Tools -and -not $All) {
-    $where = if ($saved.Target -eq 'Wsl') { "WSL $(if ($saved.Distro) { $saved.Distro } else { '(default distro)' }): $($saved.Path)" } else { $saved.Path }
-    Write-Host "Last time: $($saved.Tools -join ', ')`n       in: $where"
+    Use-Saved $saved; $reuse = $false   # only once they choose 1 or 2
+    Write-Host "Last time: $($saved.Tools -join ', ')`n       in: $(Format-Where $Target $WslPath $FolderPath $Distro)"
     $c = Read-Choice 'What now?' @('Update those tools', 'Choose tools again (add or remove)', 'Start over (install somewhere else)')
-    if ($c -le 2) { $Target = $saved.Target; $Path = $saved.Path; $Distro = $saved.Distro; $reuse = $true }
+    if ($c -le 2) { $reuse = $true } else { $Target = $null; $WslPath = $null; $FolderPath = $null; $Distro = $null }
     if ($c -eq 1) { $Tools = @($saved.Tools) }
     if ($c -eq 2) { $Tools = Select-Tools @($saved.Tools) }
 }
 
+# --- where -------------------------------------------------------------------------------------------------------
 if (-not $Target) {
-    $c = Read-Choice 'Install where?' @('WSL: web tools as Docker containers, command-line tools in Linux', 'A Windows folder: everything installed natively')
-    $Target = @('Wsl', 'Folder')[$c - 1]
+    $c = Read-Choice 'Install where?' @(
+        'Split (recommended): Docker containers in WSL, command-line tools in a Windows folder',
+        'Everything in WSL: containers, and the command-line tools in Linux',
+        'Everything in a Windows folder (no containers: the web tools run natively)')
+    $Target = @('Both', 'Wsl', 'Folder')[$c - 1]
 }
-function Get-WslDistros {
-    # docker-desktop* are Docker Desktop's own distros: never used.
-    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return @() }
-    $out = try { wsl.exe -l -q 2>$null } catch { $null }
-    if ($LASTEXITCODE -ne 0) { return @() }   # no distribution: it prints a help message instead of names
-    @($out | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notmatch '^docker-desktop' })
+if ($Path) {   # -Path is the folder of a single place
+    if ($Target -eq 'Wsl' -and -not $WslPath) { $WslPath = $Path }
+    elseif ($Target -eq 'Folder' -and -not $FolderPath) { $FolderPath = $Path }
+    elseif ($Target -eq 'Both') { throw '-Path is for -Target Wsl or Folder. With -Target Both, use -WslPath and -FolderPath.' }
 }
-if ($Target -eq 'Wsl') {
-    $list = Get-WslDistros
-    if (-not $list -and -not ($Distro -and $reuse)) {
-        Write-Banner 'WSL has no Linux distribution: setting up WSL with Ubuntu'
-        Write-Host 'This runs: wsl --install -d Ubuntu'
-        Write-Host ' - Windows may ask for admin rights (UAC), and to restart if WSL was not turned on before.'
-        Write-Host ' - Ubuntu then asks you for a new Linux user name and password. Remember the password:'
-        Write-Host '   sudo asks for it when this script installs Docker Engine.'
-        if (-not ($Yes -or $Update)) {
-            $a = Read-Host 'Set up WSL with Ubuntu now? [Y/n]'
-            if ($a -and $a -notmatch '^(y|yes)$') { Write-Host 'Stopped: nothing was changed.'; Stop-Script 0 }
-        }
-        wsl.exe --install -d Ubuntu
-        $list = Get-WslDistros
-        if (-not $list) {
-            Write-Host "`nWSL is not ready yet. If Windows asked for a restart, restart, open Ubuntu once from the Start menu" -ForegroundColor Yellow
-            Write-Host 'to create your Linux user, then run this script again.' -ForegroundColor Yellow
-            Stop-Script 1
-        }
-        $Distro = 'Ubuntu'
-    }
-    if (-not $Distro) {
-        $Distro = if ($list.Count -gt 1) { $list[(Read-Choice 'Which WSL distribution?' $list) - 1] } else { $list[0] }
-    }
-}
-if (-not $Path) {
-    $def = if ($Target -eq 'Wsl') { '~/devtools' } else { 'C:\DevTools' }
-    $Path = if ($Update) { $def } else { Read-Host "`nInstall folder [$def]" }
-    if (-not $Path) { $Path = $def }
-}
+
+# --- which tools -------------------------------------------------------------------------------------------------
 if ($All) { $Tools = $Names }
 if (-not $Tools) {
     $c = Read-Choice 'Which tools?' @("All of them ($($Names.Count))", 'Let me pick')
@@ -339,12 +344,101 @@ $unknown = @($Tools | Where-Object { $Names -notcontains $_ })
 if ($unknown) { throw "Unknown tool(s): $($unknown -join ', '). Known: $($Names -join ', ')" }
 $Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order
 
+$WslTools = @(); $WinTools = @()
+switch ($Target) {
+    'Wsl'    { $WslTools = $Tools }
+    'Folder' { $WinTools = $Tools }
+    'Both'   { $WslTools = @($Tools | Where-Object { $ContainerTools -contains $_ })
+               $WinTools = @($Tools | Where-Object { $ContainerTools -notcontains $_ }) }
+}
+
+# --- WSL: only when something goes there -------------------------------------------------------------------------
+function Get-WslDistros {
+    # docker-desktop* are Docker Desktop's own distros: never used. Callers wrap the result in @(): a single name
+    # would otherwise come back as a plain string, and [0] would be its first letter.
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return @() }
+    $out = try { wsl.exe -l -q 2>$null } catch { $null }
+    if ($LASTEXITCODE -ne 0) { return @() }   # no distribution: it prints a help message instead of names
+    $out | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notmatch '^docker-desktop' }
+}
+function Test-WslPath([string]$P) {
+    # WSL tools live in Linux's own disk: a Windows folder (C:\..., or /mnt/c/...) is slow, and techwright's and the
+    # containers' file ownership does not work there.
+    if ($P -match '^[A-Za-z]:' -or $P -match '\\') { return 'that is a Windows folder' }
+    if ($P -match '^/mnt/[a-z](/|$)') { return 'that is a Windows drive seen from WSL' }
+    if ($P -notmatch '^(~|/)') { return 'use a Linux path that starts with ~/ or /' }
+    return $null
+}
+
+if ($WslTools) {
+    $list = @(Get-WslDistros)
+    if (-not $list) {
+        Write-Banner 'WSL has no Linux distribution: setting up WSL with Ubuntu'
+        Write-Host 'This runs: wsl --install -d Ubuntu'
+        Write-Host ' - Windows may ask for admin rights (UAC), and to restart if WSL was not turned on before.'
+        Write-Host ' - Ubuntu then asks you for a new Linux user name and password. Remember the password:'
+        Write-Host '   sudo asks for it when this script installs Docker Engine.'
+        if (-not ($Yes -or $Update)) {
+            $a = Read-Host 'Set up WSL with Ubuntu now? [Y/n]'
+            if ($a -and $a -notmatch '^(y|yes)$') { Write-Host 'Stopped: nothing was changed.'; Stop-Script 0 }
+        }
+        wsl.exe --install -d Ubuntu
+        $list = @(Get-WslDistros)
+        if (-not $list) {
+            Write-Host "`nWSL is not ready yet. If Windows asked for a restart, restart, open Ubuntu once from the Start menu" -ForegroundColor Yellow
+            Write-Host 'to create your Linux user, then run this script again.' -ForegroundColor Yellow
+            Stop-Script 1
+        }
+        $Distro = 'Ubuntu'
+    }
+    if ($Distro -and $list -notcontains $Distro) {
+        Write-Host "`nWSL distribution '$Distro' is not on this PC (it has: $($list -join ', '))." -ForegroundColor Yellow
+        if ($Update) { throw "WSL distribution '$Distro' not found: run the script without -Update to choose another." }
+        $Distro = $null
+    }
+    if (-not $Distro) {
+        $Distro = if ($list.Count -gt 1) { $list[(Read-Choice 'Which WSL distribution?' $list) - 1] } else { $list[0] }
+    }
+    Write-Note "WSL distribution: $Distro"
+
+    if ($WslPath -and ($why = Test-WslPath $WslPath)) {
+        Write-Host "`n'$WslPath' cannot hold the WSL install: $why." -ForegroundColor Yellow
+        if ($Update) { throw "Saved WSL folder '$WslPath' is not a Linux path: run the script without -Update to choose another." }
+        $WslPath = $null
+    }
+    while (-not $WslPath) {
+        $q = if ($Target -eq 'Both') { 'WSL folder for the containers' } else { 'WSL folder' }
+        Write-Note "A Linux folder, inside WSL (Windows sees it at \\wsl.localhost\$Distro\...)."
+        $WslPath = if ($Update) { '~/devtools' } else { Read-Host "`n$q [~/devtools]" }
+        if (-not $WslPath) { $WslPath = '~/devtools' }
+        if ($why = Test-WslPath $WslPath) {
+            Write-Host "  '$WslPath': $why. Use a Linux folder such as ~/devtools or ~/work/tools." -ForegroundColor Yellow
+            $WslPath = $null
+        }
+    }
+}
+
+# --- Windows folder: only when something goes there --------------------------------------------------------------
+if ($WinTools -and -not $FolderPath) {
+    $q = if ($Target -eq 'Both') { 'Windows folder for the command-line tools' } else { 'Windows folder' }
+    $FolderPath = if ($Update) { 'C:\DevTools' } else { Read-Host "`n$q [C:\DevTools]" }
+    if (-not $FolderPath) { $FolderPath = 'C:\DevTools' }
+}
+if ($WinTools -and $FolderPath -notmatch '^[A-Za-z]:\\|^\\\\') {
+    throw "'$FolderPath' is not a Windows folder: give a full path such as C:\DevTools."
+}
+
 # --- the plan ----------------------------------------------------------------------------------------------------
-$whereText = if ($Target -eq 'Wsl') { "WSL distribution $Distro, folder $Path" } else { "Windows folder $Path (commands in $Path\bin)" }
-Write-Banner "Plan: $($Tools.Count) tool(s) into $whereText"
-Write-Host 'For each tool: get the code (clone, or pull if already there), then:'
+Write-Banner "Plan: $($Tools.Count) tool(s)"
+if ($WslTools) { Write-Host "  WSL ($Distro):    $WslPath" }
+if ($WinTools) { Write-Host "  Windows folder:   $FolderPath (commands in $FolderPath\bin)" }
+Write-Host "`nFor each tool: get the code (clone, or pull if already there), then:"
 for ($i = 0; $i -lt $Tools.Count; $i++) {
-    Write-Host ("  {0,2}. {1,-16} {2}" -f ($i + 1), $Tools[$i], $Catalog[$Tools[$i]].$Target)
+    $t = $Tools[$i]
+    $inWsl = $WslTools -contains $t
+    $place = if ($inWsl) { 'WSL' } else { 'Windows' }
+    $how = if ($inWsl) { $Catalog[$t].Wsl } else { $Catalog[$t].Folder }
+    Write-Host ("  {0,2}. {1,-16} {2,-8} {3}" -f ($i + 1), $t, $place, $how)
 }
 if (-not ($Yes -or $Update)) {
     $a = Read-Host "`nGo ahead? [Y/n]"
@@ -352,7 +446,8 @@ if (-not ($Yes -or $Update)) {
 }
 
 # Saved before installing, so a run that fails part way can be retried with -Update.
-[pscustomobject]@{ Target = $Target; Path = $Path; Distro = $Distro; Tools = $Tools } |
+$single = switch ($Target) { 'Wsl' { $WslPath } 'Folder' { $FolderPath } default { $null } }
+[pscustomobject]@{ Target = $Target; WslPath = $WslPath; FolderPath = $FolderPath; Path = $single; Distro = $Distro; Tools = $Tools } |
     ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
 Write-Note "Choices saved to $SettingsFile"
 
@@ -627,7 +722,14 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo; warn "~/.local/bin is not 
     # The script goes to a temp file with LF line endings and runs from there, so prompts (sudo, git) reach this console.
     $tmp = Join-Path $env:TEMP "install-devtools-$PID.sh"
     [IO.File]::WriteAllText($tmp, ($bash -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
-    $linuxTmp = (& wsl.exe @wslArgs -- wslpath -a ($tmp -replace '\\', '/')).Trim()
+    $linuxTmp = "$(& wsl.exe @wslArgs -- wslpath -a ($tmp -replace '\\', '/') 2>&1)".Trim()
+    if ($LASTEXITCODE -or -not $linuxTmp.StartsWith('/')) {
+        Write-Host "`n!! WSL did not start '$Distro': $linuxTmp" -ForegroundColor Red
+        Write-Host '   Check it with: wsl -l -v' -ForegroundColor Red
+        $script:ExitCode = 1; $script:NoSummary = $true
+        Remove-Item $tmp -ErrorAction SilentlyContinue
+        return
+    }
     & wsl.exe @wslArgs --cd '~' -- bash $linuxTmp "path=$Path" @Tools
     $script:ExitCode = $LASTEXITCODE
     Remove-Item $tmp -ErrorAction SilentlyContinue
@@ -846,15 +948,28 @@ function Install-InFolder {
 # --- run ---------------------------------------------------------------------------------------------------------
 $script:ExitCode = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
-if ($Target -eq 'Wsl') { Install-InWsl } else { Install-InFolder }
+$codes = @()
+if ($WslTools) {
+    if ($WinTools) { Write-Banner "Part 1 of 2: $($WslTools.Count) container tool(s) in WSL" }
+    $Tools = $WslTools; $Path = $WslPath
+    Install-InWsl; $codes += $script:ExitCode
+}
+if ($WinTools) {
+    if ($WslTools) { Write-Banner "Part 2 of 2: $($WinTools.Count) command-line tool(s) in Windows" }
+    $Tools = $WinTools; $Path = $FolderPath; $script:ExitCode = 0
+    Install-InFolder; $codes += $script:ExitCode
+}
+$script:ExitCode = if ($codes | Where-Object { $_ -ne 0 }) { 1 } else { 0 }
 
-$verdict = if ($script:ExitCode -eq 0) { 'Finished' } else { 'Finished with failures (see the summary)' }
+$verdict = if ($script:ExitCode -eq 0) { 'Finished' }
+           elseif ($script:NoSummary -and -not $WinTools) { 'Stopped: see the message above' }
+           else { 'Finished with failures (see the summary and the messages above)' }
 Write-Banner "$verdict in $(Format-Time $total.Elapsed)"
 Write-Host 'Run this script again any time to update the tools (Enter at the first question, or -Update).'
 
 if ($Schedule) { Register-WeeklyUpdate }
 elseif (Get-WeeklyTask) { Write-Note "Weekly update: on (scheduled task '$TaskName'; -Unschedule turns it off)" }
-elseif (-not ($Update -or $Yes)) {
+elseif (-not ($Update -or $Yes) -and $script:ExitCode -eq 0) {
     $a = Read-Host "`nUpdate these tools automatically every week (Mondays 12:37, a Windows scheduled task)? [Y/n]"
     if (-not $a -or $a -match '^(y|yes)$') { Register-WeeklyUpdate }
     else { Write-Note 'No weekly update. Turn it on later with -Schedule.' }

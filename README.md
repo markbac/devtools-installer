@@ -33,8 +33,15 @@ Or straight from GitHub, without cloning:
 
 It asks:
 
-1. **Where:** WSL (the web tools run as Docker containers) or a Windows folder (everything installed natively).
+1. **Where:**
+   1. **Split (recommended):** the Docker container tools (groma, sbom-review-kit, techwright web, bpmn-text
+      editor) in WSL, and every command-line tool (codelens, pr-pull, journey-map, omni-uart, arch-text) in a
+      Windows folder.
+   2. **Everything in WSL.**
+   3. **Everything in a Windows folder**, with no containers.
 2. **Which tools:** all of them, or pick some by number or name.
+3. **The folders it needs:** a Linux folder in WSL (`~/devtools`; a Windows path such as `C:\...` is refused,
+   because WSL tools must live on Linux's own disk) and/or a Windows folder (`C:\DevTools`).
 
 It then shows the plan and asks before changing anything. Each tool gets a numbered step (`[3/9] groma`) with
 what it is doing, and the run ends with a summary: each tool's result, time taken and how to use it.
@@ -71,6 +78,9 @@ shares no commit with it is moved to the new one, and the old code is kept on a 
 `before-new-history-<date>`.
 
 ## What goes where
+
+With **Split**, the tools marked *container* below go to WSL and the rest to the Windows folder. WSL is only
+set up when something goes there.
 
 **WSL** (`~/devtools` by default)
 
@@ -127,8 +137,9 @@ Every Python tool gets its own virtual environment (`<tool>/.venv`), never the s
 
 | Option | |
 |---|---|
-| `-Target Wsl\|Folder` | where, without asking |
-| `-Path <folder>` | install folder |
+| `-Target Both\|Wsl\|Folder` | where, without asking (Both = Split) |
+| `-WslPath <linux folder>` / `-FolderPath <windows folder>` | the folders, without asking |
+| `-Path <folder>` | with Wsl or Folder: the one folder |
 | `-Distro <name>` | WSL distribution |
 | `-Tools a,b` / `-All` | which tools, without asking |
 | `-Update` | update the saved tools, no questions |
