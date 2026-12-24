@@ -7,7 +7,7 @@ One PowerShell script that installs, and later updates, these tools on a Windows
 | [groma](https://github.com/markbac/groma) | requirements management (web server + `req` CLI) |
 | [codelens](https://github.com/markbac/codelens) | C/C++/Python static analysis; installed with `codelens[python]` (pylint) and its private plugins (codelens-misra: MISRA C, ISO/IEC TS 17961) when you have access |
 | [sbom-review-kit](https://github.com/markbac/sbom-review-kit) | SBOM generation and component reviews |
-| [techwright](https://github.com/markbac/techwright) | Markdown to Word/PowerPoint/PDF/HTML |
+| [techwright](https://github.com/markbac/techwright) | Markdown to Word/PowerPoint/PDF/HTML, with a web editor for documents and for diagrams (BPMN, arch-text, Mermaid, PlantUML and more) |
 | [pr-pull](https://github.com/markbac/pr-pull) | review Azure DevOps/GitHub/GitLab pull requests locally |
 | [journey-map](https://github.com/markbac/journey-map) | journey map / architecture slide builder *(private repo)* |
 | [omni-uart](https://github.com/markbac/omni-uart) | serial/UART terminal and logger |
@@ -121,12 +121,16 @@ set up when something goes there.
 | groma | Docker container | http://localhost:8765 |
 | sbom-review-kit | Docker container | http://localhost:8766 |
 | bpmn-text | Docker container (web editor) | http://localhost:8080 |
-| techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888 |
-| arch-text | Docker image + `arch-text` command (no UI of its own: open its `.excalidraw` output in [excalidraw.com](https://excalidraw.com) or the Excalidraw VS Code extension) | `arch-text --help` |
+| techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888, diagram editor at http://localhost:8888/diagrams |
+| arch-text | Docker image + `arch-text` command (edit and view its `.archt` files in the techwright web diagram editor, http://localhost:8888/diagrams) | `arch-text --help` |
 | codelens, omni-uart | Python virtual environment each (codelens with `[python]`) | `codelens`, `omni-uart` |
 | codelens's private plugins | installed into codelens's virtual environment; skipped without access | `codelens standards list` |
 | pr-pull | Python virtual environment (standard library only) | `pr_pull` |
 | journey-map | files only | open `journey_builder.html` |
+
+**bpmn-text's own editor is still installed by default.** The techwright web diagram editor also edits BPMN, so
+you can leave bpmn-text out when you pick tools. Keep it for a BPMN editor without techwright's large first
+build. In a Windows folder, bpmn-text also gives you the `bpmn-text` command.
 
 If a port is already taken on the first install, the next free one is used, and shown in the summary.
 Commands go in `~/.local/bin`.
