@@ -83,6 +83,10 @@
 .PARAMETER Unschedule
     Turn the weekly update off (removes the scheduled task) and stop.
 
+.PARAMETER ResetPassword
+    Set the password of a sign-in for groma and techwright web (in WSL). Asks for the name and the new password;
+    a name that does not exist yet becomes an admin account. Also on the first menu when the script is run again.
+
 .PARAMETER Info
     Write TOOLS.md again from what is installed now (links with their real ports, whether each container runs,
     commands, folders, how to start and stop the containers) and open it. Every install or update writes it too:
@@ -117,7 +121,8 @@ param(
     [switch]$Schedule,
     [switch]$Unschedule,
     [switch]$NoSelfUpdate,
-    [switch]$Info
+    [switch]$Info,
+    [switch]$ResetPassword
 )
 
 $ErrorActionPreference = 'Stop'
@@ -282,6 +287,17 @@ $Commands = @{   # the commands each tool gives you (Windows folder: in <folder>
 }
 $ComposeDir = @{ 'groma' = 'groma'; 'sbom-review-kit' = 'sbom-review-kit'; 'bpmn-text' = 'bpmn-text'; 'techwright' = 'techwright/deploy/web' }
 
+function Invoke-WslProbe([string]$D, [string]$Script, [string[]]$ProbeArgs) {
+    # Runs a small bash script in WSL and returns its output lines ($null if WSL did not answer).
+    $tmp = Join-Path $env:TEMP "devtools-probe-$PID.sh"
+    [IO.File]::WriteAllText($tmp, ($Script -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+    try {
+        $lt = "$(& wsl.exe -d $D -- wslpath -a ($tmp -replace '\\', '/') 2>$null)".Trim()
+        if ($lt) { & wsl.exe -d $D -e bash $lt @ProbeArgs 2>$null }
+    }
+    finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+}
+
 function Get-ToolsDocPath($S) {
     $win = if ($S.FolderPath) { $S.FolderPath } elseif ($S.Target -eq 'Folder') { $S.Path } else { $null }
     if ($win) { Join-Path $win 'TOOLS.md' } else { Join-Path $StateDir 'TOOLS.md' }
@@ -311,11 +327,7 @@ echo "sbom-review-kit|$(port "$R/sbom-review-kit/.env" SBOM_PORT 8766)|$(up "$R/
 echo "techwright|$(port "$R/techwright/deploy/web/.env" TECHWRIGHT_WEB_PORT 8888)|$(up "$R/techwright/deploy/web")"
 echo "bpmn-text|$(port "$R/bpmn-text/.env" BPMN_TEXT_PORT 8080)|$(up "$R/bpmn-text")"
 '@
-        $tmp = Join-Path $env:TEMP "devtools-info-$PID.sh"
-        [IO.File]::WriteAllText($tmp, ($q -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
-        $lt = "$(& wsl.exe -d $D -- wslpath -a ($tmp -replace '\\', '/') 2>$null)".Trim()
-        $out = if ($lt) { & wsl.exe -d $D -e bash $lt "path=$wslRoot" 2>$null }
-        Remove-Item $tmp -ErrorAction SilentlyContinue
+        $out = Invoke-WslProbe $D $q @("path=$wslRoot")
         foreach ($l in @($out)) { $f = "$l" -split '\|'; if ($f.Count -ge 2) { $state[$f[0]] = $f } }
         if ($state['root']) { $root = $state['root'][1]; $unc = "\\wsl.localhost\$D" + ($root -replace '/', '\') }
         else { $root = $wslRoot }
@@ -472,6 +484,105 @@ function Format-Where([string]$T, [string]$W, [string]$F, [string]$D) {
     }
 }
 
+# --- the admin account for groma and techwright web -------------------------------------------------------------
+function Read-Account([switch]$Always) {
+    # Asks for the admin account to create, but only for a web tool that has none yet (-Always: for a password
+    # reset, every one). Leaves it in DEVTOOLS_USER / DEVTOOLS_PASS, which WSLENV hands to the WSL part (never on
+    # a command line).
+    if ($env:DEVTOOLS_PASS) { if (-not $env:DEVTOOLS_USER) { $env:DEVTOOLS_USER = 'admin' }; return }
+    $web = @($WslTools | Where-Object { $_ -in 'groma', 'techwright' })
+    if (-not $web) { return }
+    if ($Always) { $need = $web } else {
+    if ($Update -or $Yes) { return }
+    $q = @'
+R="${1#path=}"; R="${R/#\~/$HOME}"; shift
+for t in "$@"; do case "$t" in
+  techwright) [ -f "$R/techwright/deploy/web/.env" ] || echo techwright ;;
+  groma) if [ -f "$R/groma/.env" ] && (cd "$R/groma" && docker compose exec -T groma test -s /repo/.groma/users.yaml) >/dev/null 2>&1; then :; else echo groma; fi ;;
+esac; done
+'@
+    $need = @(Invoke-WslProbe $Distro $q (@("path=$Path") + $web) | Where-Object { $_ })
+    }
+    if (-not $need) { return }
+    $names = ($need | ForEach-Object { if ($_ -eq 'techwright') { 'techwright web' } else { $_ } }) -join ' and '
+    if ($Always) {
+        Write-Banner 'Set or reset a sign-in password'
+        Write-Host "For $names. A name that exists gets the new password; a new name becomes an admin account."
+        Write-Note '(press Enter at the password to cancel)'
+    }
+    else {
+        Write-Banner 'Sign-in account'
+        Write-Host "$names will get an admin account you can sign in with. Choose its name and password"
+        Write-Note '(only for this install; press Enter at the password to skip: techwright then gets a random one, groma none)'
+    }
+    do { $u = Read-Host '  User name [admin]'; if (-not $u) { $u = 'admin' }
+         $okName = $u -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+         if (-not $okName) { Write-Host '  Letters, digits, dot, dash or underscore only.' -ForegroundColor Yellow } } until ($okName)
+    while ($true) {
+        $p1 = Read-Host '  Password (8 characters or more)' -AsSecureString
+        $t1 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($p1))
+        if (-not $t1) { Write-Note 'Skipped: no account chosen.'; return }
+        if ($t1.Length -lt 8) { Write-Host '  At least 8 characters, please.' -ForegroundColor Yellow; continue }
+        $p2 = Read-Host '  Password again' -AsSecureString
+        $t2 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($p2))
+        if ($t1 -ne $t2) { Write-Host '  The two passwords differ: again.' -ForegroundColor Yellow; continue }
+        break
+    }
+    $env:DEVTOOLS_USER = $u; $env:DEVTOOLS_PASS = $t1
+    Write-Note "Account $u will be made for $names."
+}
+
+function Invoke-ResetPassword {
+    # Sets the password of an account in groma and techwright web (in WSL), making it as an admin if it is new.
+    if (-not $saved) { throw "Nothing installed yet ($SettingsFile): run the script first." }
+    Use-Saved $saved
+    $script:WslTools = @(@($saved.Tools) | Where-Object { $_ -in 'groma', 'techwright' -and ($Target -eq 'Wsl' -or $Target -eq 'Both') })
+    if (-not $WslTools) { Write-Host 'Neither groma nor techwright web is installed in WSL here: there is no sign-in to reset.' -ForegroundColor Yellow; return 1 }
+    $script:Path = $WslPath
+    Read-Account -Always
+    if (-not $env:DEVTOOLS_PASS) { return 0 }
+    $env:WSLENV = (@(($env:WSLENV -split ':') | Where-Object { $_ -and $_ -notmatch '^DEVTOOLS_(USER|PASS)' }) + 'DEVTOOLS_USER', 'DEVTOOLS_PASS') -join ':'
+    $q = @'
+R="${1#path=}"; R="${R/#\~/$HOME}"; shift; U="$DEVTOOLS_USER"; P="$DEVTOOLS_PASS"
+twice() { printf '%s\n%s\n' "$P" "$P"; }
+for t in "$@"; do case "$t" in
+  groma)
+    cd "$R/groma" 2>/dev/null || { echo "groma|FAIL|not installed in $R/groma"; continue; }
+    if docker compose run --rm -T groma req user list --repo /repo 2>/dev/null | awk '{print $1}' | grep -qxF -- "$U"; then
+      twice | docker compose run --rm -T groma req user passwd "$U" --repo /repo >/dev/null 2>&1 && r="password of $U changed" || r=""
+    else
+      docker compose exec -T groma test -d /repo/requirements >/dev/null 2>&1 || docker compose run --rm -T groma req init defaults --repo /repo --id my-reqs --title 'My requirements' >/dev/null 2>&1
+      twice | docker compose run --rm -T groma req user add "$U" --role admin --repo /repo >/dev/null 2>&1 && r="admin account $U added" || r=""
+    fi
+    [ -n "$r" ] && { docker compose restart >/dev/null 2>&1; echo "groma|OK|$r"; } || echo "groma|FAIL|could not set it: cd $R/groma && docker compose run --rm groma req user passwd $U --repo /repo"
+    ;;
+  techwright)
+    cd "$R/techwright/deploy/web" 2>/dev/null || { echo "techwright|FAIL|not installed in $R/techwright"; continue; }
+    if docker compose run --rm -T techwright-web techwright web user list 2>/dev/null | awk '{print $1}' | grep -qxF -- "$U"; then
+      twice | docker compose run --rm -T techwright-web techwright web user password "$U" >/dev/null 2>&1 && r="password of $U changed" || r=""
+    else
+      twice | docker compose run --rm -T techwright-web techwright web user add "$U" --admin >/dev/null 2>&1 && r="admin account $U added" || r=""
+    fi
+    [ -n "$r" ] && { docker compose restart >/dev/null 2>&1; echo "techwright|OK|$r"; } || echo "techwright|FAIL|could not set it: cd $R/techwright/deploy/web && docker compose run --rm techwright-web techwright web user password $U"
+    ;;
+esac; done
+'@
+    Write-Sub 'Setting it in WSL (each tool restarts for a few seconds)'
+    try { $out = Invoke-WslProbe $Distro $q (@("path=$WslPath") + $WslTools) }
+    finally { Remove-Item Env:DEVTOOLS_PASS, Env:DEVTOOLS_USER -ErrorAction SilentlyContinue }
+    $bad = 0
+    foreach ($l in @($out)) {
+        $f = "$l" -split '\|', 3; if ($f.Count -ne 3) { continue }
+        $name = if ($f[0] -eq 'techwright') { 'techwright web' } else { $f[0] }
+        Write-Host ('  {0,-5} {1,-15} {2}' -f $f[1], $name, $f[2]) -ForegroundColor $(if ($f[1] -eq 'OK') { 'Green' } else { 'Red' })
+        if ($f[1] -ne 'OK') { $bad++ }
+    }
+    if (-not $out) { Write-Host "  WSL ($Distro) did not answer." -ForegroundColor Red; $bad++ }
+    return [int]($bad -gt 0)
+}
+
+if ($ResetPassword) { Stop-Script (Invoke-ResetPassword) }
+
 if ($Update) {
     if (-not $saved) { throw "Nothing saved yet ($SettingsFile): run the script once without -Update." }
     Use-Saved $saved
@@ -481,7 +592,9 @@ if ($Update) {
 elseif ($saved -and -not $Target -and -not $Tools -and -not $All) {
     Use-Saved $saved; $reuse = $false   # only once they choose 1 or 2
     Write-Host "Last time: $($saved.Tools -join ', ')`n       in: $(Format-Where $Target $WslPath $FolderPath $Distro)"
-    $c = Read-Choice 'What now?' @('Update those tools', 'Choose tools again (add or remove)', 'Start over (install somewhere else)')
+    $c = Read-Choice 'What now?' @('Update those tools', 'Choose tools again (add or remove)', 'Start over (install somewhere else)',
+                                   'Set or reset a sign-in password (groma, techwright web)')
+    if ($c -eq 4) { Stop-Script (Invoke-ResetPassword) }
     if ($c -le 2) { $reuse = $true } else { $Target = $null; $WslPath = $null; $FolderPath = $null; $Distro = $null }
     if ($c -eq 1) { $Tools = @($saved.Tools) }
     if ($c -eq 2) { $Tools = Select-Tools @($saved.Tools) }
@@ -846,8 +959,21 @@ t_groma() {
   if [ ! -f .env ]; then p=$(free_port 8765); sub "Writing settings: .env (port $p)"; printf 'GROMA_PORT=%s\nGROMA_UID=%s\nGROMA_GID=%s\n' "$p" "$(id -u)" "$(id -g)" > .env; fi
   compose_up || return 1
   USE="http://localhost:$(envval .env GROMA_PORT 8765)"
-  note "New requirements repository? Once: cd $ROOT/groma && docker compose run --rm groma req init defaults --repo /repo --id my-reqs --title 'My requirements'"
-  note "then: docker compose run --rm groma req user add admin --role admin --repo /repo && docker compose restart"
+  if docker compose exec -T groma test -s /repo/.groma/users.yaml >/dev/null 2>&1; then return 0; fi
+  if [ -n "${DEVTOOLS_PASS:-}" ]; then
+    if ! docker compose exec -T groma test -d /repo/requirements >/dev/null 2>&1; then
+      sub "Making an empty requirements repository (req init defaults, id my-reqs)"
+      docker compose run --rm -T groma req init defaults --repo /repo --id my-reqs --title 'My requirements' >/dev/null 2>&1 || { err "req init failed: docker compose run --rm groma req init defaults --repo /repo"; return 1; }
+    fi
+    sub "Adding the admin account '$DEVTOOLS_USER'"
+    printf '%s\n%s\n' "$DEVTOOLS_PASS" "$DEVTOOLS_PASS" | docker compose run --rm -T groma req user add "$DEVTOOLS_USER" --role admin --repo /repo >/dev/null 2>&1 \
+      || { err "could not add the account: docker compose run --rm groma req user add NAME --role admin --repo /repo"; return 1; }
+    docker compose restart >/dev/null 2>&1
+    note "Sign in as $DEVTOOLS_USER with the password you chose."
+  else
+    note "groma has no account yet, so nobody can sign in. Run this script again (it asks for one), or by hand:"
+    note "  cd $ROOT/groma && docker compose run --rm groma req user add admin --role admin --repo /repo && docker compose restart"
+  fi
 }
 CODELENS_PLUGINS="codelens-misra"   # private plugin repos, installed into codelens's venv when you can reach them
 t_codelens() {
@@ -880,18 +1006,39 @@ t_techwright() {
   get techwright && need_docker || return 1
   cd deploy/web
   if [ ! -f .env ]; then
-    sub "First install: writing settings (deploy/web/.env), data in ~/techwright-data, a random admin password"
+    sub "First install: writing settings (deploy/web/.env), data in ~/techwright-data"
     bash deploy.sh --no-pull >/dev/null   # writes .env and stops
     setenv .env TECHWRIGHT_DATA "$HOME/techwright-data"
     setenv .env TECHWRIGHT_WEB_PORT "$(free_port 8888)"
-    setenv .env TECHWRIGHT_WEB_PASSWORD "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
+    setenv .env COMPOSE_PROJECT_NAME techwright   # not "web" (the folder's name), which other stacks use too
+    if [ -n "${DEVTOOLS_PASS:-}" ]; then TW_NEW_USER=yes
+    else
+      setenv .env TECHWRIGHT_WEB_PASSWORD "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
+      note "Sign in as admin with TECHWRIGHT_WEB_PASSWORD from $ROOT/techwright/deploy/web/.env, then change it."
+    fi
     chmod 600 .env
-    note "Sign in as admin with TECHWRIGHT_WEB_PASSWORD from $ROOT/techwright/deploy/web/.env, then change it."
     note "The first build of the tool image takes 5 to 30 minutes and about 5 GB."
+  fi
+  # techwright's deploy.sh deletes any container named py-doc-web (techwright's old name). Only let it when that
+  # container is this same install; a py-doc-web from elsewhere is someone's own stack.
+  if docker container inspect py-doc-web >/dev/null 2>&1; then
+    wd=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' py-doc-web 2>/dev/null)
+    if [ "$wd" != "$PWD" ]; then
+      err "Not running techwright's deploy.sh: it deletes any container named py-doc-web (techwright's old name),"
+      err "and you have one from ${wd:-another place}. Rename that container or stop using that name, then run this again."
+      return 1
+    fi
   fi
   sub "Running techwright's deploy.sh (builds what changed, restarts)"
   bash deploy.sh --no-pull || { err "deploy.sh failed"; return 1; }
   USE="http://localhost:$(envval .env TECHWRIGHT_WEB_PORT 8888)"
+  if [ "${TW_NEW_USER:-}" = yes ]; then
+    sub "Adding the admin account '$DEVTOOLS_USER'"
+    printf '%s\n%s\n' "$DEVTOOLS_PASS" "$DEVTOOLS_PASS" | docker compose run --rm -T techwright-web techwright web user add "$DEVTOOLS_USER" --admin >/dev/null 2>&1 \
+      || { err "could not add the account: cd $ROOT/techwright/deploy/web && docker compose run --rm techwright-web techwright web user add NAME --admin"; return 1; }
+    docker compose restart >/dev/null 2>&1
+    note "Sign in as $DEVTOOLS_USER with the password you chose."
+  fi
 }
 t_pr-pull() {
   get pr-pull || return 1
@@ -1173,14 +1320,89 @@ function Install-InFolder {
     if ($results | Where-Object Result -ne 'OK') { $script:ExitCode = 1 }
 }
 
+# --- check that everything runs -----------------------------------------------------------------------------------
+$CheckCmd = @{ 'groma' = 'req'; 'codelens' = 'codelens'; 'sbom-review-kit' = 'sbom-generate'; 'techwright' = 'techwright'
+               'pr-pull' = 'pr_pull'; 'omni-uart' = 'omni-uart'; 'arch-text' = 'arch-text'; 'bpmn-text' = 'bpmn-text' }
+
+function Test-Everything([string[]]$InWsl, [string[]]$InWin) {
+    Write-Banner 'Checking that everything runs'
+    $rows = @()
+    if ($InWsl) {
+        $q = @'
+R="${1#path=}"; R="${R/#\~/$HOME}"; W="${2#wait=}"; shift 2
+export PATH="$HOME/.local/bin:$PATH"
+port() { grep -oP "^$2=\K.*" "$1" 2>/dev/null || echo "$3"; }
+http() {  # waits up to W seconds for an answer: a sign-in page or redirect counts
+  local end=$((SECONDS+W)) c
+  while :; do
+    c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$1"); case "$c" in 2??|3??|401|403) echo "$c"; return 0;; esac
+    [ $SECONDS -ge $end ] && { echo "${c:-000}"; return 1; }; sleep 3
+  done
+}
+web() {  # tool, compose folder, port variable, default port
+  local d="$R/$2" p s
+  [ -d "$d" ] || { echo "$1|FAIL|not installed in $d"; return; }
+  p=$(port "$d/.env" "$3" "$4")
+  s=$(cd "$d" && docker compose ps --format '{{.State}}' 2>/dev/null | sort -u | tr '\n' ' ')
+  case "$s" in *running*) ;; *) echo "$1|FAIL|container not running (${s:-no container}): wsl --cd $d -- docker compose up -d; logs: docker compose logs"; return;; esac
+  if c=$(http "http://localhost:$p/"); then echo "$1|OK|http://localhost:$p answers ($c)"; else echo "$1|FAIL|http://localhost:$p does not answer ($c); logs: wsl --cd $d -- docker compose logs"; fi
+}
+cli() {  # tool, command
+  command -v "$2" >/dev/null || { echo "$1|FAIL|command $2 not found in ~/.local/bin"; return; }
+  if out=$(timeout 120 "$2" --help 2>&1); then echo "$1|OK|$2 --help works"; else echo "$1|FAIL|$2 --help failed: $(printf '%s' "$out" | tail -1 | cut -c1-120)"; fi
+}
+for t in "$@"; do case "$t" in
+  groma) web groma groma GROMA_PORT 8765 ;;
+  sbom-review-kit) web sbom-review-kit sbom-review-kit SBOM_PORT 8766 ;;
+  techwright) web techwright techwright/deploy/web TECHWRIGHT_WEB_PORT 8888 ;;
+  bpmn-text) web bpmn-text bpmn-text BPMN_TEXT_PORT 8080 ;;
+  journey-map) [ -f "$R/journey-map/journey_builder.html" ] && echo "journey-map|OK|journey_builder.html is there" || echo "journey-map|FAIL|$R/journey-map/journey_builder.html missing" ;;
+  codelens) cli codelens codelens ;; omni-uart) cli omni-uart omni-uart ;; pr-pull) cli pr-pull pr_pull ;; arch-text) cli arch-text arch-text ;;
+esac; done
+'@
+        Write-Sub 'Asking WSL: each web tool answers in a browser, each command runs (waits up to 2 minutes for a web tool that is still starting)'
+        $out = Invoke-WslProbe $Distro $q (@("path=$WslPath", 'wait=120') + $InWsl)
+        if (-not $out) { $rows += [pscustomobject]@{ Tool = '(WSL)'; Where = 'WSL'; Result = 'FAIL'; Detail = "WSL ($Distro) did not answer" } }
+        foreach ($l in @($out)) { $f = "$l" -split '\|', 3; if ($f.Count -eq 3) { $rows += [pscustomobject]@{ Tool = $f[0]; Where = 'WSL'; Result = $f[1]; Detail = $f[2] } } }
+    }
+    if ($InWin) {
+        $bin = Join-Path $FolderPath 'bin'
+        foreach ($t in $InWin) {
+            if ($t -eq 'journey-map') {
+                $f = Join-Path $FolderPath 'journey-map\journey_builder.html'
+                $r = if (Test-Path $f) { 'OK', 'journey_builder.html is there' } else { 'FAIL', "$f missing" }
+            }
+            else {
+                $c = $CheckCmd[$t]; $shim = Join-Path $bin "$c.cmd"
+                if (-not (Test-Path $shim)) { $r = 'FAIL', "$shim missing" }
+                else {
+                    $o = & cmd.exe /d /c "`"$shim`" --help 2>&1"
+                    $r = if ($LASTEXITCODE -eq 0) { 'OK', "$c --help works" } else { 'FAIL', "$c --help failed: $(@($o)[-1])" }
+                }
+            }
+            $rows += [pscustomobject]@{ Tool = $t; Where = 'Windows'; Result = $r[0]; Detail = $r[1] }
+        }
+    }
+    foreach ($r in $rows) {
+        $col = if ($r.Result -eq 'OK') { 'Green' } else { 'Red' }
+        Write-Host ('  {0,-5} {1,-16} {2,-8} {3}' -f $r.Result, $r.Tool, $r.Where, $r.Detail) -ForegroundColor $col
+    }
+    $bad = @($rows | Where-Object Result -ne 'OK')
+    if ($bad) { Write-Host "  $($bad.Count) check(s) failed: see above." -ForegroundColor Red } else { Write-Host '  Everything runs.' -ForegroundColor Green }
+    return $bad.Count
+}
+
 # --- run ---------------------------------------------------------------------------------------------------------
 $script:ExitCode = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
 $codes = @()
 if ($WslTools) {
-    if ($WinTools) { Write-Banner "Part 1 of 2: $($WslTools.Count) container tool(s) in WSL" }
     $Tools = $WslTools; $Path = $WslPath
-    Install-InWsl; $codes += $script:ExitCode
+    Read-Account
+    if ($env:DEVTOOLS_PASS) { $env:WSLENV = (@(($env:WSLENV -split ':') | Where-Object { $_ -and $_ -notmatch '^DEVTOOLS_(USER|PASS)' }) + 'DEVTOOLS_USER', 'DEVTOOLS_PASS') -join ':' }
+    if ($WinTools) { Write-Banner "Part 1 of 2: $($WslTools.Count) container tool(s) in WSL" }
+    try { Install-InWsl } finally { Remove-Item Env:DEVTOOLS_PASS, Env:DEVTOOLS_USER -ErrorAction SilentlyContinue }
+    $codes += $script:ExitCode
 }
 if ($WinTools) {
     if ($WslTools) { Write-Banner "Part 2 of 2: $($WinTools.Count) command-line tool(s) in Windows" }
@@ -1188,6 +1410,11 @@ if ($WinTools) {
     Install-InFolder; $codes += $script:ExitCode
 }
 $script:ExitCode = if ($codes | Where-Object { $_ -ne 0 }) { 1 } else { 0 }
+$failedChecks = 0
+if (-not $script:NoSummary) {
+    $failedChecks = Test-Everything $WslTools $WinTools
+    if ($failedChecks) { $script:ExitCode = 1 }
+}
 
 $verdict = if ($script:ExitCode -eq 0) { 'Finished' }
            elseif ($script:NoSummary -and -not $WinTools) { 'Stopped: see the message above' }

@@ -46,6 +46,21 @@ It asks:
 It then shows the plan and asks before changing anything. Each tool gets a numbered step (`[3/9] groma`) with
 what it is doing, and the run ends with a summary: each tool's result, time taken and how to use it.
 
+## Sign-in for groma and techwright web
+
+The first time groma or techwright web is installed, the script asks for a user name and password and makes that
+account an admin on both. (groma also gets an empty requirements repository, so you can start straight away.)
+Press Enter at the password to skip: techwright then gets a random password, written in its `.env`.
+
+**Forgotten it, or want another account?** Run the script and choose *Set or reset a sign-in password*, or run
+`Install-DevTools.ps1 -ResetPassword`. A name that exists gets the new password; a new name becomes an admin.
+
+## The check at the end
+
+Every run ends by checking that everything works: each web tool answers in a browser (it waits up to two minutes
+for one that is still starting), and each command runs (`--help`). Anything that fails is shown with what to do,
+and the run counts as failed.
+
 ## Where is everything?
 
 Every install or update writes **`TOOLS.md`**: in your Windows tools folder (`C:\DevTools\TOOLS.md`), or in
@@ -107,7 +122,7 @@ set up when something goes there.
 | sbom-review-kit | Docker container | http://localhost:8766 |
 | bpmn-text | Docker container (web editor) | http://localhost:8080 |
 | techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888 |
-| arch-text | Docker image + `arch-text` command | `arch-text --help` |
+| arch-text | Docker image + `arch-text` command (no UI of its own: open its `.excalidraw` output in [excalidraw.com](https://excalidraw.com) or the Excalidraw VS Code extension) | `arch-text --help` |
 | codelens, omni-uart | Python virtual environment each (codelens with `[python]`) | `codelens`, `omni-uart` |
 | codelens's private plugins | installed into codelens's virtual environment; skipped without access | `codelens standards list` |
 | pr-pull | Python virtual environment (standard library only) | `pr_pull` |
@@ -162,6 +177,7 @@ Every Python tool gets its own virtual environment (`<tool>/.venv`), never the s
 | `-Update` | update the saved tools, no questions |
 | `-Yes` | do not ask before starting |
 | `-Schedule` / `-Unschedule` | weekly update on / off |
+| `-ResetPassword` | set or reset a sign-in for groma and techwright web |
 | `-Info` | write `TOOLS.md` again and open it |
 | `-NoSelfUpdate` | with `-Update`: do not update the installer itself first |
 
