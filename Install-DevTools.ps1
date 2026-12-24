@@ -41,7 +41,7 @@
     A default port that is already taken (8765, 8766, 8080, 8888) moves to the next free one on first install.
 
     Needs: git. WSL: python3 with python3-venv. Folder: Python 3.11+ and Node.js 20.19+ or 22.12+.
-    sbom-review-kit and journey-map are private repositories: you need read access to them. codelens's private
+    journey-map is a private repository: you need read access to it. codelens's private
     plugins (codelens-misra: MISRA C, ISO TS 17961) are installed when you have access, else skipped. In WSL
     the script uses Windows' Git Credential Manager when WSL's git has no credential helper of its own.
 
@@ -195,7 +195,7 @@ $Catalog = [ordered]@{
     'codelens'        = @{ Desc = 'C/C++/Python static analysis, with pylint and its private plugins (MISRA) when you have access'
                            Wsl = 'Python venv with codelens[python] + private plugins you can reach; codelens command'
                            Folder = 'Python venv with codelens[python] + private plugins you can reach; codelens command' }
-    'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews (private repo)'
+    'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews'
                            Wsl = 'Docker container on http://localhost:8766'
                            Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
     'techwright'      = @{ Desc = 'Markdown to Word/PowerPoint/PDF/HTML'

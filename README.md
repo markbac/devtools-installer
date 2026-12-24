@@ -6,7 +6,7 @@ One PowerShell script that installs, and later updates, these tools on a Windows
 |---|---|
 | [groma](https://github.com/markbac/groma) | requirements management (web server + `req` CLI) |
 | [codelens](https://github.com/markbac/codelens) | C/C++/Python static analysis; installed with `codelens[python]` (pylint) and its private plugins (codelens-misra: MISRA C, ISO/IEC TS 17961) when you have access |
-| [sbom-review-kit](https://github.com/markbac/sbom-review-kit) | SBOM generation and component reviews *(private repo)* |
+| [sbom-review-kit](https://github.com/markbac/sbom-review-kit) | SBOM generation and component reviews |
 | [techwright](https://github.com/markbac/techwright) | Markdown to Word/PowerPoint/PDF/HTML |
 | [pr-pull](https://github.com/markbac/pr-pull) | review Azure DevOps/GitHub/GitLab pull requests locally |
 | [journey-map](https://github.com/markbac/journey-map) | journey map / architecture slide builder *(private repo)* |
