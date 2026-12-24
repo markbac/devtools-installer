@@ -83,6 +83,11 @@
 .PARAMETER Unschedule
     Turn the weekly update off (removes the scheduled task) and stop.
 
+.PARAMETER Info
+    Write TOOLS.md again from what is installed now (links with their real ports, whether each container runs,
+    commands, folders, how to start and stop the containers) and open it. Every install or update writes it too:
+    in the Windows tools folder, or ~\.devtools-installer when everything is in WSL.
+
 .PARAMETER NoSelfUpdate
     With -Update, do not update this script first. Normally -Update first runs git pull when the script is in a
     clone of devtools-installer, or downloads the latest copy when it is the copy the weekly update keeps.
@@ -111,7 +116,8 @@ param(
     [switch]$Yes,
     [switch]$Schedule,
     [switch]$Unschedule,
-    [switch]$NoSelfUpdate
+    [switch]$NoSelfUpdate,
+    [switch]$Info
 )
 
 $ErrorActionPreference = 'Stop'
@@ -219,6 +225,8 @@ $Catalog = [ordered]@{
 }
 $Names = @($Catalog.Keys)
 $CodeLensPlugins = @('codelens-misra')   # private plugin repos, installed into codelens's venv when you can reach them
+# Tools that run as Docker containers. With -Target Both they go to WSL, and every other tool to a Windows folder.
+$ContainerTools = @('groma', 'sbom-review-kit', 'techwright', 'bpmn-text')
 
 # --- output helpers ----------------------------------------------------------------------------------------------
 function Write-Banner([string]$Text) {
@@ -265,7 +273,172 @@ function Select-Tools([string[]]$Current) {
     }
 }
 
+
+# --- TOOLS.md: where everything is ------------------------------------------------------------------------------
+$Commands = @{   # the commands each tool gives you (Windows folder: in <folder>\bin; WSL: in ~/.local/bin)
+    'groma' = 'req, groma'; 'codelens' = 'codelens'; 'techwright' = 'techwright'; 'pr-pull' = 'pr_pull'
+    'omni-uart' = 'omni-uart'; 'arch-text' = 'arch-text'; 'bpmn-text' = 'bpmn-text'; 'journey-map' = 'journey-map'
+    'sbom-review-kit' = 'sbom-ui, sbom-generate, sbom-review-report, sbom-compare, sbom-check-upstream, sbom-check-vulns'
+}
+$ComposeDir = @{ 'groma' = 'groma'; 'sbom-review-kit' = 'sbom-review-kit'; 'bpmn-text' = 'bpmn-text'; 'techwright' = 'techwright/deploy/web' }
+
+function Get-ToolsDocPath($S) {
+    $win = if ($S.FolderPath) { $S.FolderPath } elseif ($S.Target -eq 'Folder') { $S.Path } else { $null }
+    if ($win) { Join-Path $win 'TOOLS.md' } else { Join-Path $StateDir 'TOOLS.md' }
+}
+
+function New-ToolsDoc {
+    # Writes TOOLS.md from the saved choices and what WSL reports now (ports, running containers). Returns its path.
+    if (-not (Test-Path $SettingsFile)) { throw "Nothing installed yet ($SettingsFile): run the script first." }
+    $S = Get-Content $SettingsFile -Raw | ConvertFrom-Json
+    $T = $S.Target
+    $wslRoot = if ($S.WslPath) { $S.WslPath } elseif ($T -eq 'Wsl') { $S.Path } else { $null }
+    $winRoot = if ($S.FolderPath) { $S.FolderPath } elseif ($T -eq 'Folder') { $S.Path } else { $null }
+    $tools = @($Names | Where-Object { @($S.Tools) -contains $_ })
+    $wslTools = @($tools | Where-Object { $T -eq 'Wsl' -or ($T -eq 'Both' -and $ContainerTools -contains $_) })
+    $winTools = @($tools | Where-Object { $wslTools -notcontains $_ })
+    $D = $S.Distro
+
+    # What WSL says now: the real folder, each web tool's port (it may have moved off its default) and whether it runs.
+    $state = @{}; $root = $null; $unc = $null
+    if ($wslTools -and $D) {
+        $q = @'
+R="${1#path=}"; R="${R/#\~/$HOME}"; echo "root|$R"
+port() { grep -oP "^$2=\K.*" "$1" 2>/dev/null || echo "$3"; }
+up() { [ -d "$1" ] || { echo missing; return; }; (cd "$1" && [ -n "$(docker compose ps --status running -q 2>/dev/null)" ]) && echo running || echo stopped; }
+echo "groma|$(port "$R/groma/.env" GROMA_PORT 8765)|$(up "$R/groma")"
+echo "sbom-review-kit|$(port "$R/sbom-review-kit/.env" SBOM_PORT 8766)|$(up "$R/sbom-review-kit")"
+echo "techwright|$(port "$R/techwright/deploy/web/.env" TECHWRIGHT_WEB_PORT 8888)|$(up "$R/techwright/deploy/web")"
+echo "bpmn-text|$(port "$R/bpmn-text/.env" BPMN_TEXT_PORT 8080)|$(up "$R/bpmn-text")"
+'@
+        $tmp = Join-Path $env:TEMP "devtools-info-$PID.sh"
+        [IO.File]::WriteAllText($tmp, ($q -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+        $lt = "$(& wsl.exe -d $D -- wslpath -a ($tmp -replace '\\', '/') 2>$null)".Trim()
+        $out = if ($lt) { & wsl.exe -d $D -e bash $lt "path=$wslRoot" 2>$null }
+        Remove-Item $tmp -ErrorAction SilentlyContinue
+        foreach ($l in @($out)) { $f = "$l" -split '\|'; if ($f.Count -ge 2) { $state[$f[0]] = $f } }
+        if ($state['root']) { $root = $state['root'][1]; $unc = "\\wsl.localhost\$D" + ($root -replace '/', '\') }
+        else { $root = $wslRoot }
+    }
+
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add("# Dev tools on $env:COMPUTERNAME")
+    $L.Add('')
+    $L.Add("Written by [devtools-installer](https://github.com/markbac/devtools-installer) on $(Get-Date -Format 'yyyy-MM-dd HH:mm'). It is rewritten at every install or update; to refresh it now: ``Install-DevTools.ps1 -Info``.")
+    $L.Add('')
+
+    # Web tools
+    $web = @($tools | Where-Object { $ContainerTools -contains $_ })
+    if ($web) {
+        $L.Add('## Web tools (open in a browser)'); $L.Add('')
+        $L.Add('| Tool | Link | Now | Runs in |'); $L.Add('|---|---|---|---|')
+        foreach ($t in $web) {
+            if ($wslTools -contains $t) {
+                $st = $state[$t]
+                $port = if ($st) { $st[1] } else { '?' }
+                $now = if (-not $st) { 'unknown (WSL did not answer)' } elseif ($st[2] -eq 'running') { 'running' } elseif ($st[2] -eq 'missing') { 'not installed' } else { 'stopped: see [Containers](#containers-in-wsl)' }
+                $name = if ($t -eq 'techwright') { 'techwright web' } elseif ($t -eq 'bpmn-text') { 'bpmn-text editor' } else { $t }
+                $L.Add("| $name | [http://localhost:$port](http://localhost:$port) | $now | Docker in WSL ($D) |")
+            }
+            else {
+                $how = switch ($t) {
+                    'groma' { '`req serve` in a requirements repository' }
+                    'sbom-review-kit' { '`sbom-ui` (prints its address)' }
+                    'bpmn-text' { "``$(Join-Path $winRoot 'bpmn-text\scripts\update.ps1') -NoPull -Serve``" }
+                    'techwright' { 'command line only here (techwright web is the WSL install)' }
+                }
+                $L.Add("| $t | start it yourself: $how | - | Windows |")
+            }
+        }
+        if ($wslTools | Where-Object { $ContainerTools -contains $_ }) {
+            $L.Add('')
+            $L.Add("The containers run while WSL is running. WSL stops a while after its last window closes: open a WSL terminal (or run ``wsl -d $D``) and they start again by themselves. Links work from this PC only.")
+        }
+        $L.Add('')
+    }
+
+    # Command-line tools
+    $cli = @($tools | Where-Object { -not ($wslTools -contains $_ -and $ContainerTools -contains $_) })
+    if ($cli) {
+        $L.Add('## Command-line tools'); $L.Add('')
+        $L.Add('| Tool | Commands | Runs in | What for |'); $L.Add('|---|---|---|---|')
+        foreach ($t in $cli) {
+            $where = if ($wslTools -contains $t) { "WSL ($D): ``~/.local/bin``" } else { "Windows: ``$(Join-Path $winRoot 'bin')``" }
+            $cmd = ($Commands[$t] -split ', ' | ForEach-Object { "``$_``" }) -join ', '
+            if ($t -eq 'journey-map') {
+                $file = if ($wslTools -contains $t) { "$unc\journey-map\journey_builder.html" } else { Join-Path $winRoot 'journey-map\journey_builder.html' }
+                $cmd = if ($wslTools -contains $t) { "open ``$file``" } else { "$cmd (opens ``$file``)" }
+            }
+            $L.Add("| $t | $cmd | $where | $($Catalog[$t].Desc) |")
+        }
+        $L.Add('')
+        $L.Add('Each command has `--help`. `codelens doctor` and `techwright doctor` check what those tools need.')
+        $L.Add('')
+    }
+
+    # Folders
+    $L.Add('## Folders'); $L.Add('')
+    if ($wslTools) {
+        $L.Add("- **WSL** ($D): ``$root``")
+        if ($unc) { $L.Add("  - from Windows: [$unc]($(($unc -replace '\\', '/') -replace '^//', 'file://'))  (paste ``$unc`` into Explorer)") }
+        $L.Add('  - commands: `~/.local/bin`')
+    }
+    if ($winTools) {
+        $L.Add("- **Windows:** ``$winRoot``")
+        $L.Add("  - commands: ``$(Join-Path $winRoot 'bin')`` (first on your user PATH)")
+    }
+    $L.Add('- Each tool has its own folder (its git clone) in there; Python tools keep their virtual environment in `<tool>/.venv`.')
+    $L.Add('')
+
+    # Containers
+    $managed = @($wslTools | Where-Object { $ComposeDir.ContainsKey($_) })
+    if ($managed) {
+        $L.Add('## Containers in WSL'); $L.Add('')
+        $L.Add('From PowerShell (or drop the `wsl ... --` part inside a WSL terminal):'); $L.Add('')
+        $L.Add('| Tool | Start | Stop | Logs |'); $L.Add('|---|---|---|---|')
+        foreach ($t in $managed) {
+            $dir = "$root/$($ComposeDir[$t])"
+            $pre = "wsl -d $D --cd $dir --"
+            $L.Add("| $t | ``$pre docker compose up -d`` | ``$pre docker compose stop`` | ``$pre docker compose logs -f`` |")
+        }
+        $L.Add('')
+        $L.Add("Docker is Docker Engine inside WSL ($D), not Docker Desktop. All containers: ``wsl -d $D -- docker ps``.")
+        $L.Add('')
+    }
+
+    # Updates
+    $L.Add('## Updating'); $L.Add('')
+    $L.Add('Run the installer again and press Enter at the first question, or with no questions:'); $L.Add('')
+    $L.Add('```powershell'); $L.Add('Install-DevTools.ps1 -Update'); $L.Add('```'); $L.Add('')
+    $task = Get-WeeklyTask
+    if ($task) {
+        $next = (Get-ScheduledTaskInfo -TaskName $TaskName).NextRunTime
+        $L.Add("Weekly update: **on**, next on $($next.ToString('ddd d MMM HH:mm')). Log: ``$(Join-Path $StateDir 'update.log')``. Off: ``-Unschedule``.")
+    }
+    else { $L.Add('Weekly update: **off**. On: `Install-DevTools.ps1 -Schedule`.') }
+    $L.Add('')
+    $L.Add("Your choices: ``$SettingsFile``.")
+    $L.Add('')
+
+    # Links
+    $L.Add('## Each tool'); $L.Add('')
+    foreach ($t in $tools) { $L.Add("- [$t](https://github.com/markbac/$t): $($Catalog[$t].Desc)") }
+    if ($tools -contains 'codelens') { $L.Add("  - codelens's private plugins: $(($CodeLensPlugins | ForEach-Object { "[$_](https://github.com/markbac/$_)" }) -join ', ') (installed when you have access)") }
+
+    $doc = Get-ToolsDocPath $S
+    New-Item -ItemType Directory -Force -Path (Split-Path $doc) | Out-Null
+    [IO.File]::WriteAllText($doc, ($L -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
+    return $doc
+}
+
 Write-Banner 'Dev tools installer: installs or updates markbac tools'
+
+if ($Info) {
+    $doc = New-ToolsDoc
+    Write-Host "Written: $doc" -ForegroundColor Green
+    Invoke-Item $doc
+    Stop-Script 0
+}
 
 if ($Unschedule) {
     if (Get-WeeklyTask) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Write-Host 'Weekly update is off: the scheduled task is removed.' }
@@ -282,9 +455,6 @@ if ($Update) { Update-Self }
 $saved = $null
 $reuse = $false
 if (Test-Path $SettingsFile) { $saved = Get-Content $SettingsFile -Raw | ConvertFrom-Json }
-
-# Tools that run as Docker containers. With -Target Both they go to WSL, and every other tool to a Windows folder.
-$ContainerTools = @('groma', 'sbom-review-kit', 'techwright', 'bpmn-text')
 
 function Use-Saved($S) {
     # Older settings files had one Path, for their one place.
@@ -579,6 +749,18 @@ ensure_docker() {
     err "docker still does not answer: run wsl --shutdown in Windows, then this script again"; return 1
   fi
   DOCKER=yes
+  # The containers come back by themselves (restart: unless-stopped) only if Docker starts with WSL: that needs
+  # systemd in the distro, with the docker service enabled.
+  if [ "$(ps -p 1 -o comm=)" = systemd ]; then
+    systemctl is-enabled -q docker 2>/dev/null || { sub "Making Docker start with WSL (systemctl enable docker)"; sudo systemctl enable docker >/dev/null 2>&1 || warn "could not enable the docker service"; }
+  elif ! grep -qE '^\s*systemd\s*=\s*true' /etc/wsl.conf 2>/dev/null; then
+    sub "Turning on systemd in /etc/wsl.conf, so Docker and the containers start whenever WSL starts"
+    if grep -qE '^\s*systemd\s*=' /etc/wsl.conf 2>/dev/null; then sudo sed -i -E 's/^\s*systemd\s*=.*/systemd=true/' /etc/wsl.conf
+    elif grep -q '^\[boot\]' /etc/wsl.conf 2>/dev/null; then sudo sed -i '/^\[boot\]/a systemd=true' /etc/wsl.conf
+    else printf '\n[boot]\nsystemd=true\n' | sudo tee -a /etc/wsl.conf >/dev/null; fi \
+      && warn "Restart WSL once for it to apply: in Windows run  wsl --terminate $WSL_DISTRO_NAME  (your containers start again after that)" \
+      || warn "could not change /etc/wsl.conf: until systemd is on, start Docker after each WSL start with: sudo service docker start"
+  fi
 }
 
 if [ "$WANT_DOCKER" = yes ]; then
@@ -1020,4 +1202,10 @@ elseif (-not ($Update -or $Yes) -and $script:ExitCode -eq 0) {
     if (-not $a -or $a -match '^(y|yes)$') { Register-WeeklyUpdate }
     else { Write-Note 'No weekly update. Turn it on later with -Schedule.' }
 }
+try {
+    $doc = New-ToolsDoc
+    Write-Host "`nWhere everything is (links, commands, folders): $doc" -ForegroundColor Cyan
+    Write-Note 'Rewritten at every install and update; -Info rewrites and opens it.'
+}
+catch { Write-Warning "Could not write TOOLS.md: $_" }
 Stop-Script $script:ExitCode

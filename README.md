@@ -46,6 +46,23 @@ It asks:
 It then shows the plan and asks before changing anything. Each tool gets a numbered step (`[3/9] groma`) with
 what it is doing, and the run ends with a summary: each tool's result, time taken and how to use it.
 
+## Where is everything?
+
+Every install or update writes **`TOOLS.md`**: in your Windows tools folder (`C:\DevTools\TOOLS.md`), or in
+`~\.devtools-installer\TOOLS.md` when everything is in WSL. Its path is shown at the end of the run. It has:
+
+- the web tools' links, with the real port (a taken port moves to the next free one) and whether each is running;
+- every command and what it is for;
+- the folders, including the WSL one as Windows sees it (`\\wsl.localhost\Ubuntu\home\<you>\devtools`);
+- how to start, stop and see the logs of each container, and how updates are set up.
+
+To rewrite it from what is there now and open it: `Install-DevTools.ps1 -Info`.
+
+**Do the containers start by themselves?** Yes, whenever WSL starts: they are set to `restart: unless-stopped`,
+and the installer makes sure Docker starts with WSL (it turns on systemd in the distro if needed; then restart WSL
+once with `wsl --terminate <distro>`). WSL itself stops a while after its last window closes, and the containers
+with it; open a WSL terminal, or run `wsl -d Ubuntu`, and they are back in a few seconds.
+
 ## Update
 
 Run it again. Your choices are saved in `~\.devtools-installer.json`, so pressing Enter at the first question
@@ -145,6 +162,7 @@ Every Python tool gets its own virtual environment (`<tool>/.venv`), never the s
 | `-Update` | update the saved tools, no questions |
 | `-Yes` | do not ask before starting |
 | `-Schedule` / `-Unschedule` | weekly update on / off |
+| `-Info` | write `TOOLS.md` again and open it |
 | `-NoSelfUpdate` | with `-Update`: do not update the installer itself first |
 
 `Get-Help .\Install-DevTools.ps1 -Full` has the details.
