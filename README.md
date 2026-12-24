@@ -5,8 +5,7 @@ One PowerShell script that installs, and later updates, these tools on a Windows
 | Tool | What it is |
 |---|---|
 | [groma](https://github.com/markbac/groma) | requirements management (web server + `req` CLI) |
-| [codelens](https://github.com/markbac/codelens) | C/C++/Python static analysis; installed with `codelens[python]` (pylint) |
-| codelens-misra | MISRA C and ISO/IEC TS 17961 rule sets for codelens, as a plugin *(private repo; picking it brings codelens)* |
+| [codelens](https://github.com/markbac/codelens) | C/C++/Python static analysis; installed with `codelens[python]` (pylint) and its private plugins (codelens-misra: MISRA C, ISO/IEC TS 17961) when you have access |
 | [sbom-review-kit](https://github.com/markbac/sbom-review-kit) | SBOM generation and component reviews *(private repo)* |
 | [techwright](https://github.com/markbac/techwright) | Markdown to Word/PowerPoint/PDF/HTML |
 | [pr-pull](https://github.com/markbac/pr-pull) | review Azure DevOps/GitHub/GitLab pull requests locally |
@@ -15,7 +14,8 @@ One PowerShell script that installs, and later updates, these tools on a Windows
 | [arch-text](https://github.com/markbac/arch-text) | architecture diagrams as text -> Excalidraw/SVG/PNG |
 | [bpmn-text](https://github.com/markbac/bpmn-text) | BPMN as text, with a web editor |
 
-The private repos need read access: ask for it, or leave those tools out.
+The private repos need read access: ask for it, or leave those tools out. codelens's private plugins are
+installed when you have access and skipped (with a note) when you don't; codelens itself is public.
 
 ## Run it
 
@@ -80,7 +80,7 @@ pulled, only rebuilt.
 | techwright | Docker container (techwright web; first build ~5 GB, 5-30 min) | http://localhost:8888 |
 | arch-text | Docker image + `arch-text` command | `arch-text --help` |
 | codelens, omni-uart | Python virtual environment each (codelens with `[python]`) | `codelens`, `omni-uart` |
-| codelens-misra | plugin installed into codelens's virtual environment | `codelens standards list` |
+| codelens's private plugins | installed into codelens's virtual environment; skipped without access | `codelens standards list` |
 | pr-pull | Python virtual environment (standard library only) | `pr_pull` |
 | journey-map | files only | open `journey_builder.html` |
 

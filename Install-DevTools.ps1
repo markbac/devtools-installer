@@ -4,7 +4,7 @@
     Install or update Mark's dev tools on a dev PC: in WSL (web tools as Docker containers) or in a Windows folder.
 
 .DESCRIPTION
-    Tools: groma, codelens (+ codelens-misra), sbom-review-kit, techwright, pr-pull, journey-map, omni-uart, arch-text, bpmn-text.
+    Tools: groma, codelens (+ its private plugins), sbom-review-kit, techwright, pr-pull, journey-map, omni-uart, arch-text, bpmn-text.
 
     What it does:
       1. Asks where to install (WSL or a Windows folder) and which tools (all, or pick some).
@@ -41,7 +41,8 @@
     A default port that is already taken (8765, 8766, 8080, 8888) moves to the next free one on first install.
 
     Needs: git. WSL: python3 with python3-venv. Folder: Python 3.11+ and Node.js 20.19+ or 22.12+.
-    codelens-misra, sbom-review-kit and journey-map are private repositories: you need read access to them. In WSL
+    sbom-review-kit and journey-map are private repositories: you need read access to them. codelens's private
+    plugins (codelens-misra: MISRA C, ISO TS 17961) are installed when you have access, else skipped. In WSL
     the script uses Windows' Git Credential Manager when WSL's git has no credential helper of its own.
 
 .PARAMETER Target
@@ -180,12 +181,9 @@ $Catalog = [ordered]@{
     'groma'           = @{ Desc = 'requirements management (web server + req CLI)'
                            Wsl = 'Docker container on http://localhost:8765'
                            Folder = 'groma''s own update script: Python venv, web UI build; req/groma commands' }
-    'codelens'        = @{ Desc = 'C/C++/Python static analysis, with pylint for Python (codelens[python])'
-                           Wsl = 'Python venv with codelens[python]; codelens command'
-                           Folder = 'Python venv with codelens[python]; codelens command' }
-    'codelens-misra'  = @{ Desc = 'MISRA C / ISO TS 17961 rule sets for codelens (private repo; brings codelens)'
-                           Wsl = 'plugin installed into codelens''s venv'
-                           Folder = 'plugin installed into codelens''s venv' }
+    'codelens'        = @{ Desc = 'C/C++/Python static analysis, with pylint and its private plugins (MISRA) when you have access'
+                           Wsl = 'Python venv with codelens[python] + private plugins you can reach; codelens command'
+                           Folder = 'Python venv with codelens[python] + private plugins you can reach; codelens command' }
     'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews (private repo)'
                            Wsl = 'Docker container on http://localhost:8766'
                            Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
@@ -209,6 +207,7 @@ $Catalog = [ordered]@{
                            Folder = 'bpmn-text''s own update script: npm build, Chromium; bpmn-text command' }
 }
 $Names = @($Catalog.Keys)
+$CodeLensPlugins = @('codelens-misra')   # private plugin repos, installed into codelens's venv when you can reach them
 
 # --- output helpers ----------------------------------------------------------------------------------------------
 function Write-Banner([string]$Text) {
@@ -334,13 +333,11 @@ if (-not $Tools) {
     $Tools = if ($c -eq 1) { $Names } else { Select-Tools @() }
 }
 $Tools = @($Tools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+# Old names: codelens-misra was a tool of its own for a while; it now comes with codelens.
+$Tools = @($Tools | ForEach-Object { if ($_ -eq 'codelens-misra') { 'codelens' } else { $_ } } | Select-Object -Unique)
 $unknown = @($Tools | Where-Object { $Names -notcontains $_ })
 if ($unknown) { throw "Unknown tool(s): $($unknown -join ', '). Known: $($Names -join ', ')" }
-if ($Tools -contains 'codelens-misra' -and $Tools -notcontains 'codelens') {
-    Write-Note 'codelens-misra is a plugin for codelens, so codelens is added too.'
-    $Tools += 'codelens'
-}
-$Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order: codelens before its plugin
+$Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order
 
 # --- the plan ----------------------------------------------------------------------------------------------------
 $whereText = if ($Target -eq 'Wsl') { "WSL distribution $Distro, folder $Path" } else { "Windows folder $Path (commands in $Path\bin)" }
@@ -522,13 +519,20 @@ t_groma() {
   note "New requirements repository? Once: cd $ROOT/groma && docker compose run --rm groma req init defaults --repo /repo --id my-reqs --title 'My requirements'"
   note "then: docker compose run --rm groma req user add admin --role admin --repo /repo && docker compose restart"
 }
-t_codelens()  { get codelens  && venv_install 'codelens[python]' codelens && USE="codelens doctor"; }
-t_codelens-misra() {
-  get codelens-misra || return 1
-  [ -x "$ROOT/codelens/.venv/bin/pip" ] || { err "codelens is not installed in $ROOT/codelens"; return 1; }
-  sub "Installing the plugin into codelens's virtual environment (pip install -e)"
-  "$ROOT/codelens/.venv/bin/pip" install -q -e "$ROOT/codelens-misra" || { err "pip install failed"; return 1; }
-  USE="codelens: MISRA C and ISO TS 17961 standards available"
+CODELENS_PLUGINS="codelens-misra"   # private plugin repos, installed into codelens's venv when you can reach them
+t_codelens() {
+  get codelens && venv_install 'codelens[python]' codelens || return 1
+  local got=()
+  for p in $CODELENS_PLUGINS; do
+    if [ ! -d "$ROOT/$p/.git" ] && ! git "${GITC[@]}" ls-remote -q "https://github.com/markbac/$p.git" HEAD >/dev/null 2>&1; then
+      note "plugin $p: skipped (private repo markbac/$p: no access)"; continue
+    fi
+    get "$p" || { warn "plugin $p: could not get it, skipped"; continue; }
+    sub "Installing plugin $p into codelens's virtual environment"
+    "$ROOT/codelens/.venv/bin/pip" install -q -e "$ROOT/$p" && got+=("$p") || warn "plugin $p: pip install failed, skipped"
+  done
+  USE="codelens doctor"; [ ${#got[@]} -gt 0 ] && USE="$USE (plugins: ${got[*]})"
+  return 0
 }
 t_omni-uart() {
   get omni-uart && venv_install omni-uart omni-uart || return 1
@@ -691,14 +695,22 @@ $FolderInstall = @{
         foreach ($c in 'req', 'groma') { New-Shim $c "`"$(Join-Path $d ".venv\Scripts\$c.exe")`" %*" }
         'req --help; web UI: req serve (in a requirements repo)'
     }
-    'codelens'        = { Install-Venv (Get-Repo 'codelens') @('codelens') '[python]'; 'codelens doctor' }
-    'codelens-misra'  = {
-        $d = Get-Repo 'codelens-misra'
-        $venvPy = Join-Path $Path 'codelens\.venv\Scripts\python.exe'
-        if (-not (Test-Path $venvPy)) { throw "codelens is not installed in $(Join-Path $Path 'codelens')" }
-        Write-Sub "Installing the plugin into codelens's virtual environment (pip install -e)"
-        & $venvPy -m pip install -q -e $d; if ($LASTEXITCODE) { throw 'pip install failed' }
-        'codelens: MISRA C and ISO TS 17961 standards available'
+    'codelens' = {
+        $d = Get-Repo 'codelens'
+        Install-Venv $d @('codelens') '[python]'
+        $venvPy = Join-Path $d '.venv\Scripts\python.exe'
+        $got = @()
+        foreach ($p in $CodeLensPlugins) {
+            if (-not (Test-Path (Join-Path $Path "$p\.git"))) {
+                git ls-remote -q "https://github.com/markbac/$p.git" HEAD *> $null
+                if ($LASTEXITCODE) { Write-Note "plugin ${p}: skipped (private repo markbac/${p}: no access)"; continue }
+            }
+            try { $pd = Get-Repo $p } catch { Write-Warning "plugin ${p}: could not get it ($_), skipped"; continue }
+            Write-Sub "Installing plugin $p into codelens's virtual environment"
+            & $venvPy -m pip install -q -e $pd
+            if ($LASTEXITCODE) { Write-Warning "plugin ${p}: pip install failed, skipped" } else { $got += $p }
+        }
+        if ($got) { "codelens doctor (plugins: $($got -join ', '))" } else { 'codelens doctor' }
     }
     'sbom-review-kit' = {
         Install-Venv (Get-Repo 'sbom-review-kit') @('sbom-generate', 'sbom-review-report', 'sbom-ui', 'sbom-compare', 'sbom-check-upstream', 'sbom-check-vulns')
