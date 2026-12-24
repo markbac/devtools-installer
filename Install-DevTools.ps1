@@ -4,7 +4,7 @@
     Install or update Mark's dev tools on a dev PC: in WSL (web tools as Docker containers) or in a Windows folder.
 
 .DESCRIPTION
-    Tools: groma, codelens, sbom-review-kit, techwright, pr-pull, journey-map, omni-uart, arch-text, bpmn-text.
+    Tools: groma, codelens (+ codelens-misra), sbom-review-kit, techwright, pr-pull, journey-map, omni-uart, arch-text, bpmn-text.
 
     What it does:
       1. Asks where to install (WSL or a Windows folder) and which tools (all, or pick some).
@@ -41,7 +41,7 @@
     A default port that is already taken (8765, 8766, 8080, 8888) moves to the next free one on first install.
 
     Needs: git. WSL: python3 with python3-venv. Folder: Python 3.11+ and Node.js 20.19+ or 22.12+.
-    codelens, sbom-review-kit and journey-map are private repositories: you need read access to them. In WSL
+    codelens-misra, sbom-review-kit and journey-map are private repositories: you need read access to them. In WSL
     the script uses Windows' Git Credential Manager when WSL's git has no credential helper of its own.
 
 .PARAMETER Target
@@ -180,9 +180,12 @@ $Catalog = [ordered]@{
     'groma'           = @{ Desc = 'requirements management (web server + req CLI)'
                            Wsl = 'Docker container on http://localhost:8765'
                            Folder = 'groma''s own update script: Python venv, web UI build; req/groma commands' }
-    'codelens'        = @{ Desc = 'C/C++/Python static analysis (private repo)'
-                           Wsl = 'Python venv; codelens command'
-                           Folder = 'Python venv; codelens command' }
+    'codelens'        = @{ Desc = 'C/C++/Python static analysis, with pylint for Python (codelens[python])'
+                           Wsl = 'Python venv with codelens[python]; codelens command'
+                           Folder = 'Python venv with codelens[python]; codelens command' }
+    'codelens-misra'  = @{ Desc = 'MISRA C / ISO TS 17961 rule sets for codelens (private repo; brings codelens)'
+                           Wsl = 'plugin installed into codelens''s venv'
+                           Folder = 'plugin installed into codelens''s venv' }
     'sbom-review-kit' = @{ Desc = 'SBOM generation and component reviews (private repo)'
                            Wsl = 'Docker container on http://localhost:8766'
                            Folder = 'Python venv; sbom-* commands (sbom-ui for the web UI)' }
@@ -333,7 +336,11 @@ if (-not $Tools) {
 $Tools = @($Tools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $unknown = @($Tools | Where-Object { $Names -notcontains $_ })
 if ($unknown) { throw "Unknown tool(s): $($unknown -join ', '). Known: $($Names -join ', ')" }
-$Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order
+if ($Tools -contains 'codelens-misra' -and $Tools -notcontains 'codelens') {
+    Write-Note 'codelens-misra is a plugin for codelens, so codelens is added too.'
+    $Tools += 'codelens'
+}
+$Tools = @($Names | Where-Object { $Tools -contains $_ })   # catalogue order: codelens before its plugin
 
 # --- the plan ----------------------------------------------------------------------------------------------------
 $whereText = if ($Target -eq 'Wsl') { "WSL distribution $Distro, folder $Path" } else { "Windows folder $Path (commands in $Path\bin)" }
@@ -485,11 +492,12 @@ make_venv() {  # every Python tool gets its own .venv in its folder; nothing goe
   python3 -m venv "$1/.venv" || { err "no venv: sudo apt install -y python3-venv"; return 1; }
 }
 
-venv_install() {  # $1 = folder, rest = commands to link into ~/.local/bin
-  local d="$ROOT/$1"; shift
+venv_install() {  # $1 = folder[extras], e.g. codelens[python]; rest = commands to link into ~/.local/bin
+  local name="${1%%[*}" extras=""; [ "$1" != "$name" ] && extras="[${1#*[}"
+  local d="$ROOT/$name"; shift
   make_venv "$d" || return 1
-  sub "Installing the Python package and its dependencies (pip)"
-  "$d/.venv/bin/pip" install -q --upgrade pip && "$d/.venv/bin/pip" install -q -e "$d" || { err "pip install failed"; return 1; }
+  sub "Installing the Python package and its dependencies (pip install -e .$extras)"
+  "$d/.venv/bin/pip" install -q --upgrade pip && "$d/.venv/bin/pip" install -q -e "$d$extras" || { err "pip install failed"; return 1; }
   sub "Adding command(s) to ~/.local/bin: $*"
   for c in "$@"; do ln -sf "$d/.venv/bin/$c" "$HOME/.local/bin/$c"; done
 }
@@ -514,7 +522,14 @@ t_groma() {
   note "New requirements repository? Once: cd $ROOT/groma && docker compose run --rm groma req init defaults --repo /repo --id my-reqs --title 'My requirements'"
   note "then: docker compose run --rm groma req user add admin --role admin --repo /repo && docker compose restart"
 }
-t_codelens()  { get codelens  && venv_install codelens codelens && USE="codelens --help"; }
+t_codelens()  { get codelens  && venv_install 'codelens[python]' codelens && USE="codelens doctor"; }
+t_codelens-misra() {
+  get codelens-misra || return 1
+  [ -x "$ROOT/codelens/.venv/bin/pip" ] || { err "codelens is not installed in $ROOT/codelens"; return 1; }
+  sub "Installing the plugin into codelens's virtual environment (pip install -e)"
+  "$ROOT/codelens/.venv/bin/pip" install -q -e "$ROOT/codelens-misra" || { err "pip install failed"; return 1; }
+  USE="codelens: MISRA C and ISO TS 17961 standards available"
+}
 t_omni-uart() {
   get omni-uart && venv_install omni-uart omni-uart || return 1
   USE="omni-uart --help"
@@ -648,11 +663,11 @@ function New-Venv([string]$Dir) {
     return $venvPy
 }
 
-function Install-Venv([string]$Dir, [string[]]$Commands) {
+function Install-Venv([string]$Dir, [string[]]$Commands, [string]$Extras = '') {
     $venvPy = New-Venv $Dir
-    Write-Sub 'Installing the Python package and its dependencies (pip)'
+    Write-Sub "Installing the Python package and its dependencies (pip install -e .$Extras)"
     & $venvPy -m pip install -q --upgrade pip
-    & $venvPy -m pip install -q -e $Dir; if ($LASTEXITCODE) { throw 'pip install failed' }
+    & $venvPy -m pip install -q -e "$Dir$Extras"; if ($LASTEXITCODE) { throw 'pip install failed' }
     Write-Sub "Adding command(s) to ${Bin}: $($Commands -join ', ')"
     foreach ($c in $Commands) { New-Shim $c "`"$(Join-Path $Dir ".venv\Scripts\$c.exe")`" %*" }
 }
@@ -676,7 +691,15 @@ $FolderInstall = @{
         foreach ($c in 'req', 'groma') { New-Shim $c "`"$(Join-Path $d ".venv\Scripts\$c.exe")`" %*" }
         'req --help; web UI: req serve (in a requirements repo)'
     }
-    'codelens'        = { Install-Venv (Get-Repo 'codelens') @('codelens'); 'codelens --help' }
+    'codelens'        = { Install-Venv (Get-Repo 'codelens') @('codelens') '[python]'; 'codelens doctor' }
+    'codelens-misra'  = {
+        $d = Get-Repo 'codelens-misra'
+        $venvPy = Join-Path $Path 'codelens\.venv\Scripts\python.exe'
+        if (-not (Test-Path $venvPy)) { throw "codelens is not installed in $(Join-Path $Path 'codelens')" }
+        Write-Sub "Installing the plugin into codelens's virtual environment (pip install -e)"
+        & $venvPy -m pip install -q -e $d; if ($LASTEXITCODE) { throw 'pip install failed' }
+        'codelens: MISRA C and ISO TS 17961 standards available'
+    }
     'sbom-review-kit' = {
         Install-Venv (Get-Repo 'sbom-review-kit') @('sbom-generate', 'sbom-review-report', 'sbom-ui', 'sbom-compare', 'sbom-check-upstream', 'sbom-check-vulns')
         'sbom-ui (web UI), sbom-generate --help'
