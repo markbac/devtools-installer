@@ -452,11 +452,32 @@ $single = switch ($Target) { 'Wsl' { $WslPath } 'Folder' { $FolderPath } default
 Write-Note "Choices saved to $SettingsFile"
 
 # --- WSL ---------------------------------------------------------------------------------------------------------
+function Find-Gcm {
+    # Git Credential Manager comes with Git for Windows, which can be installed for all users or just one.
+    $roots = @()
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($git) { $roots += Split-Path (Split-Path $git.Source) }   # ...\Git\cmd\git.exe or ...\Git\bin\git.exe -> ...\Git
+    $roots += "$env:ProgramFiles\Git", "$env:LOCALAPPDATA\Programs\Git", "${env:ProgramFiles(x86)}\Git"
+    $found = foreach ($r in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+        foreach ($rel in 'mingw64\bin\git-credential-manager.exe', 'mingw64\libexec\git-core\git-credential-manager.exe',
+                         'mingw64\bin\git-credential-manager-core.exe') {
+            $f = Join-Path $r $rel
+            if (Test-Path $f) { $f }
+        }
+    }
+    if (-not $found) {   # a stand-alone GCM install, or one on the PATH
+        $c = Get-Command git-credential-manager.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { $found = $c.Source }
+    }
+    @($found)[0]
+}
+
 function Install-InWsl {
     $bash = @'
 set -uo pipefail
 ORIG_ARGS=("$@")
 ROOT="${1#path=}"; ROOT="${ROOT/#\~/$HOME}"; shift   # "path=" stops PowerShell expanding a leading ~
+GCM_WIN="${1#gcm=}"; shift   # Windows' Git Credential Manager as WSL sees it, found by the PowerShell side ('' if none)
 TOTAL=$#
 C='\033[36m'; D='\033[2m'; G='\033[32m'; R='\033[31m'; Y='\033[33m'; N='\033[0m'
 sub()  { echo -e "  > $*"; }
@@ -471,13 +492,34 @@ command -v git >/dev/null || { err "git is missing: sudo apt install -y git"; ex
 sub "git: $(git --version)"
 export GIT_TERMINAL_PROMPT=0
 # No git credential helper in WSL: use Windows' Git Credential Manager for these clones and pulls (private repos).
-GITC=()
-if [ -z "$(git config --get credential.helper 2>/dev/null)" ]; then
-  for g in "/mnt/c/Program Files/Git/mingw64/bin/git-credential-manager.exe" "/mnt/c/Program Files/Git/mingw64/libexec/git-core/git-credential-manager.exe"; do
-    if [ -x "$g" ]; then GITC=(-c "credential.helper=${g// /\\ }"); break; fi
+# Sign-in for private repos, first that works: WSL git's own credential helper; Windows' Git Credential Manager
+# (wherever Git for Windows is installed); the GitHub CLI signed in inside WSL. Only for this script's git calls.
+GITC=(); SIGNIN=""
+helper="$(git config --get credential.helper 2>/dev/null)"
+if [ -n "$helper" ]; then
+  SIGNIN="WSL git's own credential helper ($helper)"
+else
+  for g in "$GCM_WIN" "/mnt/c/Program Files/Git/mingw64/bin/git-credential-manager.exe" "/mnt/c/Program Files/Git/mingw64/libexec/git-core/git-credential-manager.exe"; do
+    if [ -n "$g" ] && [ -f "$g" ]; then GITC=(-c "credential.helper=${g// /\\ }"); SIGNIN="Windows Git Credential Manager ($g)"; break; fi
   done
+  if [ -z "$SIGNIN" ] && command -v gh >/dev/null && gh auth status -h github.com >/dev/null 2>&1; then
+    GITC=(-c 'credential.https://github.com.helper=' -c 'credential.https://github.com.helper=!gh auth git-credential')
+    SIGNIN="GitHub CLI (gh) signed in inside WSL"
+  fi
 fi
-if [ ${#GITC[@]} -gt 0 ]; then sub "git sign-in: Windows Git Credential Manager"; else sub "git sign-in: $(git config --get credential.helper || echo 'none (private repos will fail: gh auth login && gh auth setup-git)')"; fi
+if [ -n "$SIGNIN" ]; then sub "git sign-in: $SIGNIN"; else sub "git sign-in: NONE found - public repos work, private ones will fail (the fix is shown then)"; fi
+
+signin_help() {  # after a failed clone of markbac/$1
+  if [ -z "$SIGNIN" ]; then
+    err "WSL has no way to sign in to GitHub, so the private repo markbac/$1 cannot be cloned. Either:"
+    err "  - sign in the GitHub CLI inside WSL:  sudo apt install -y gh && gh auth login && gh auth setup-git"
+    err "  - or install Git for Windows (it brings Git Credential Manager), sign in once on Windows with: git clone https://github.com/markbac/$1"
+    err "then run this script again."
+  else
+    err "Signed in with $SIGNIN, but GitHub did not let it read markbac/$1."
+    err "Check that this GitHub account has access to markbac/$1 (ask for it), or that the sign-in window was not cancelled."
+  fi
+}
 
 # --- Docker Engine in WSL (never Docker Desktop) ---
 DOCKER=no
@@ -564,7 +606,7 @@ get() {  # clone or pull markbac/$1 into $ROOT/$1, then cd there
   local d="$ROOT/$1"
   if [ ! -d "$d/.git" ]; then
     sub "Getting the code: cloning github.com/markbac/$1"
-    git "${GITC[@]}" clone -q "https://github.com/markbac/$1.git" "$d" || { err "clone failed. A private repo needs read access and git sign-in (see above)."; return 1; }
+    git "${GITC[@]}" clone -q "https://github.com/markbac/$1.git" "$d" || { signin_help "$1"; return 1; }
   elif [ -n "$(git -C "$d" status --porcelain --untracked-files=no)" ]; then
     sub "Getting the code: $1 has local changes, so it is NOT pulled; rebuilding what is there"
   else
@@ -730,7 +772,11 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo; warn "~/.local/bin is not 
         Remove-Item $tmp -ErrorAction SilentlyContinue
         return
     }
-    & wsl.exe @wslArgs --cd '~' -- bash $linuxTmp "path=$Path" @Tools
+    # Windows' Git Credential Manager, wherever Git for Windows is, for WSL's git to sign in with.
+    $gcm = Find-Gcm
+    $gcmLinux = ''
+    if ($gcm) { $gcmLinux = "$(& wsl.exe @wslArgs -- wslpath -a ($gcm -replace '\\', '/') 2>$null)".Trim() }
+    & wsl.exe @wslArgs --cd '~' -- bash $linuxTmp "path=$Path" "gcm=$gcmLinux" @Tools
     $script:ExitCode = $LASTEXITCODE
     Remove-Item $tmp -ErrorAction SilentlyContinue
 }
