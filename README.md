@@ -131,8 +131,8 @@ set up when something goes there.
 
 **bpmn-text's own editor is not installed in WSL by default**, because the techwright web diagram editor edits BPMN
 too. Choose it for a BPMN editor without techwright's large first build, or use `-All`. If you have it already,
-updating the same tools keeps updating it, and nothing is uninstalled. An install only in a Windows folder has no techwright web, so bpmn-text is still in its
-default, with the `bpmn-text` command.
+updating the same tools keeps updating it, and nothing is uninstalled. An install only in a Windows folder has no
+techwright web, so bpmn-text is still in its default, with the `bpmn-text` command.
 
 If a port is already taken on the first install, the next free one is used, and shown in the summary.
 Commands go in `~/.local/bin`.
